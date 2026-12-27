@@ -20,7 +20,7 @@ _MAX_BACKOFF_S = 60.0
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 _QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s\"'<>\\]+", re.IGNORECASE)
-_API_KEY_RE = re.compile(r"((?:^|[\s?&,;\"'])api_key=)[^&\s\"'<>\\,;]+", re.IGNORECASE)
+_API_KEY_RE = re.compile(r"((?:^|[\s?&,;\"'(])api_key=)[^&\s\"'<>\\,;)]+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE)
 _GOOGLE_KEY_RE = re.compile(r"AIza[A-Za-z0-9_-]{20,}")
 _OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")
@@ -80,7 +80,7 @@ def _is_retryable_error(exc: BaseException, error_text: str) -> bool:
         return False
 
     status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
         return status_code in _TRANSIENT_STATUS_CODES
 
     if isinstance(
@@ -102,6 +102,10 @@ def _compute_backoff_seconds(attempt: int, error_text: str) -> float:
     return min(_MAX_BACKOFF_S, float(2.0**attempt))
 
 
+def _is_real_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
 @dataclass(frozen=True, slots=True)
 class OpenAIModelConfig:
     """Validated configuration for an OpenAI-compatible chat completions provider."""
@@ -119,13 +123,29 @@ class OpenAIModelConfig:
             raise ValueError("model must be a non-empty string")
         if not self.api_key.strip():
             raise ValueError("api_key must be a non-empty string")
-        if not math.isfinite(self.input_cost_per_million) or self.input_cost_per_million < 0:
+        if (
+            not _is_real_number(self.input_cost_per_million)
+            or not math.isfinite(self.input_cost_per_million)
+            or self.input_cost_per_million < 0
+        ):
             raise ValueError("input_cost_per_million must be a non-negative finite number")
-        if not math.isfinite(self.output_cost_per_million) or self.output_cost_per_million < 0:
+        if (
+            not _is_real_number(self.output_cost_per_million)
+            or not math.isfinite(self.output_cost_per_million)
+            or self.output_cost_per_million < 0
+        ):
             raise ValueError("output_cost_per_million must be a non-negative finite number")
-        if self.max_retries < 0:
-            raise ValueError("max_retries must be >= 0")
-        if not math.isfinite(self.default_timeout_s) or self.default_timeout_s <= 0:
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 0
+        ):
+            raise ValueError("max_retries must be a non-negative integer")
+        if (
+            not _is_real_number(self.default_timeout_s)
+            or not math.isfinite(self.default_timeout_s)
+            or self.default_timeout_s <= 0
+        ):
             raise ValueError("default_timeout_s must be a positive finite number")
 
 
@@ -198,16 +218,21 @@ class OpenAIModelAdapter:
         *,
         response_schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
     ) -> ModelResponse:
-        if not math.isfinite(timeout_s) or timeout_s <= 0:
+        effective_timeout = self._config.default_timeout_s if timeout_s is None else timeout_s
+        if (
+            not _is_real_number(effective_timeout)
+            or not math.isfinite(effective_timeout)
+            or effective_timeout <= 0
+        ):
             raise ValueError("timeout_s must be a positive finite number")
 
         payload: dict[str, Any] = {
             "model": self._config.model,
             "messages": [{"role": m.role, "content": m.content} for m in messages],
             "temperature": temperature,
-            "timeout": timeout_s,
+            "timeout": effective_timeout,
         }
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object"}

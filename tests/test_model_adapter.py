@@ -150,13 +150,24 @@ def test_provider_factory_helpers_set_exact_base_urls() -> None:
         {"input_cost_per_million": -0.01},
         {"input_cost_per_million": math.inf},
         {"input_cost_per_million": math.nan},
+        {"input_cost_per_million": True},
+        {"input_cost_per_million": False},
         {"output_cost_per_million": -1.0},
         {"output_cost_per_million": math.inf},
+        {"output_cost_per_million": math.nan},
+        {"output_cost_per_million": True},
+        {"output_cost_per_million": False},
         {"max_retries": -1},
+        {"max_retries": True},
+        {"max_retries": False},
+        {"max_retries": 1.5},
+        {"max_retries": 2.0},
         {"default_timeout_s": 0.0},
         {"default_timeout_s": -5.0},
         {"default_timeout_s": math.nan},
         {"default_timeout_s": math.inf},
+        {"default_timeout_s": True},
+        {"default_timeout_s": False},
     ],
 )
 def test_config_validation_rejects_invalid_values(kwargs: dict[str, Any]) -> None:
@@ -229,11 +240,19 @@ def test_generate_normal_and_json_schema_forwarding_and_cost() -> None:
     assert second_call["timeout"] == 30.0
 
 
-@pytest.mark.parametrize("bad_timeout", [0.0, -1.0, math.nan, math.inf])
-def test_generate_rejects_invalid_timeout(bad_timeout: float) -> None:
+@pytest.mark.parametrize("bad_timeout", [0.0, -1.0, math.nan, math.inf, True, False])
+def test_generate_rejects_invalid_timeout(bad_timeout: Any) -> None:
     adapter = OpenAIModelAdapter(_make_config(), client=_FakeClient([]))
     with pytest.raises(ValueError):
         adapter.generate([ModelMessage(role="user", content="hi")], timeout_s=bad_timeout)
+
+
+def test_generate_uses_config_default_timeout_when_omitted() -> None:
+    client = _FakeClient([_fake_response("ok")])
+    adapter = OpenAIModelAdapter(_make_config(default_timeout_s=45.0), client=client)
+
+    adapter.generate([ModelMessage(role="user", content="ping")])
+    assert client.completions.calls[0]["timeout"] == 45.0
 
 
 def test_transient_429_with_retry_delay_and_503_succeed_on_retry_2() -> None:
@@ -350,7 +369,7 @@ def test_redact_model_secrets_scrubs_all_patterns_and_preserves_prose() -> None:
     raw = (
         f"Request failed with Authorization: Bearer {bearer_tok} "
         f"at https://example.invalid/v1/chat?key={query_val}&model=fast "
-        f"api_key={api_val}; google={google_key} openai={openai_key}. "
+        f"(api_key={api_val}); google={google_key} openai={openai_key}. "
         "Please check billing status."
     )
     scrubbed = redact_model_secrets(raw)
@@ -360,7 +379,7 @@ def test_redact_model_secrets_scrubs_all_patterns_and_preserves_prose() -> None:
 
     assert "Authorization: Bearer [REDACTED]" in scrubbed
     assert "?key=[REDACTED]&model=fast" in scrubbed
-    assert "api_key=[REDACTED];" in scrubbed
+    assert "(api_key=[REDACTED]);" in scrubbed
     assert "google=[REDACTED]" in scrubbed
     assert "openai=[REDACTED]." in scrubbed
     assert "Request failed with" in scrubbed
