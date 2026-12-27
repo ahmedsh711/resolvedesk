@@ -707,7 +707,21 @@ def test_is_transient_network_error() -> None:
 
     _APIConnectionError.__name__ = "APIConnectionError"
 
+    class _ServiceUnavailableError(Exception):
+        pass
+
+    _ServiceUnavailableError.__name__ = "ServiceUnavailableError"
+
+    class _InternalServerError(Exception):
+        pass
+
+    _InternalServerError.__name__ = "InternalServerError"
+
     assert paced.is_transient_network_error(_APIConnectionError("network down"), "network down")
+    assert paced.is_transient_network_error(
+        _ServiceUnavailableError("high demand"), "high demand"
+    )
+    assert paced.is_transient_network_error(_InternalServerError("backend error"), "backend error")
     assert paced.is_transient_network_error(
         RuntimeError("dns"), "[Errno 11001] getaddrinfo failed"
     )
@@ -716,10 +730,24 @@ def test_is_transient_network_error() -> None:
         RuntimeError("dns"), "Temporary failure: temporarily unavailable"
     )
     assert paced.is_transient_network_error(RuntimeError("dns"), "Name or service not known")
+    assert paced.is_transient_network_error(
+        RuntimeError("disconnect"), "Server disconnected without sending a response."
+    )
+    assert paced.is_transient_network_error(
+        RuntimeError("gemini"), '{"error": {"code": 503, "message": "high demand"}}'
+    )
+    assert paced.is_transient_network_error(
+        RuntimeError("gemini"), '{"error": {"status": "UNAVAILABLE"}}'
+    )
+    assert paced.is_transient_network_error(RuntimeError("http"), "HTTP 503 Bad Gateway")
+    assert paced.is_transient_network_error(RuntimeError("http"), "503 Service Unavailable")
 
     assert not paced.is_transient_network_error(ValueError("bad input"), "bad input")
     assert not paced.is_transient_network_error(
         RuntimeError("401 Unauthorized"), "401 Unauthorized: invalid api key"
+    )
+    assert not paced.is_transient_network_error(
+        RuntimeError("task_503"), "failed on task_503"
     )
 
 

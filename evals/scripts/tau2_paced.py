@@ -29,13 +29,25 @@ _NETWORK_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 10.0, 20.0)
 _RETRY_BUFFER_SECONDS = 2.0
 
 _NETWORK_ERROR_NAMES: frozenset[str] = frozenset(
-    {"APIConnectionError", "ConnectError", "ReadTimeout", "TimeoutException"}
+    {
+        "APIConnectionError",
+        "ConnectError",
+        "InternalServerError",
+        "ReadTimeout",
+        "ServiceUnavailableError",
+        "TimeoutException",
+    }
 )
 _NETWORK_ERROR_SUBSTRINGS: tuple[str, ...] = (
     "getaddrinfo failed",
     "connection reset",
     "temporarily unavailable",
     "name or service not known",
+    "service unavailable",
+    "server disconnected",
+    "http 503",
+    '"code": 503',
+    '"status": "unavailable"',
 )
 
 _QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s\"'<>\\]+", re.IGNORECASE)
