@@ -16,6 +16,8 @@ dev = [
     "pre-commit",
     "pyyaml",
     "types-PyYAML",
+    "testcontainers[postgres]>=4.10,<5",
+    "hypothesis>=6.100,<7",
 ]
 
 [tool.uv]
@@ -47,3 +49,4 @@ mypy_path = ["packages/core/src", "packages/bank/src", "apps/api/src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["postgres: integration tests requiring a live Docker Postgres container"]
