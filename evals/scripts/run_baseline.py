@@ -6,6 +6,7 @@ Hard guard: refuses any task ID belonging to val/test or outside dev.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 DOMAIN = "banking_knowledge"
@@ -23,8 +25,11 @@ DEFAULT_MAX_CONCURRENCY = 1
 DEFAULT_COMMUNICATE_SCORER = "substring"
 DEFAULT_PROMPT_VERSION = "tau2-default-bm25"
 DEFAULT_NUM_TASKS = 10
+DEFAULT_PACE_RPM = 12
+DEFAULT_PACE_TPM = 200_000
 
-EVALS_DIR = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+EVALS_DIR = SCRIPT_DIR.parent
 REPO_ROOT = EVALS_DIR.parent
 DEFAULT_SPLIT_PATH = EVALS_DIR / "splits" / "banking_knowledge_v1.json"
 DEFAULT_DATA_DIR = EVALS_DIR / ".vendor" / "tau2-bench" / "data"
@@ -89,19 +94,35 @@ def build_tau2_command(
     communicate_scorer: str = DEFAULT_COMMUNICATE_SCORER,
     save_to: str,
     dry_run: bool = False,
+    pace_rpm: int = DEFAULT_PACE_RPM,
+    executable: list[str] | None = None,
 ) -> list[str]:
-    """Build the reproducible tau2 run v2.0.0 command list."""
+    """Build the reproducible tau2 run v2.0.0 command list.
+
+    When pace_rpm > 0 and dry_run is False, invokes tau2_paced.py so LiteLLM is
+    wrapped before tau2.cli is imported. Dry runs call tau2 directly to avoid
+    importing litellm unnecessarily.
+    """
     if not task_ids:
         raise ValueError("task_ids must not be empty")
     if max_concurrency < 1:
         raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency}")
+    if pace_rpm < 0:
+        raise ValueError(f"pace_rpm must be >= 0, got {pace_rpm}")
     if communicate_scorer not in {"substring", "semantic"}:
         raise ValueError(f"Unsupported communicate_scorer: {communicate_scorer}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", save_to) or ".." in save_to:
         raise ValueError("save_to must match [A-Za-z0-9][A-Za-z0-9._-]* without '..'")
 
+    if executable is not None:
+        prefix = list(executable)
+    elif pace_rpm > 0 and not dry_run:
+        prefix = [sys.executable, str(SCRIPT_DIR / "tau2_paced.py")]
+    else:
+        prefix = ["tau2"]
+
     command = [
-        "tau2",
+        *prefix,
         "run",
         "--domain",
         DOMAIN,
@@ -125,6 +146,53 @@ def build_tau2_command(
     if dry_run:
         command.append("--dry-run")
     return command
+
+
+def _load_tau2_paced() -> ModuleType:
+    module_name = "_rd_tau2_paced"
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(module_name, SCRIPT_DIR / "tau2_paced.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load tau2_paced.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _locate_results_file(env_data_dir: Path, fallback_data_dir: Path, save_to: str) -> Path:
+    primary = env_data_dir / "simulations" / save_to / "results.json"
+    if primary.is_file():
+        return primary
+    fallback = fallback_data_dir / "simulations" / save_to / "results.json"
+    if fallback.is_file():
+        return fallback
+    return primary
+
+
+def _count_clean_simulations(results_path: Path) -> tuple[int, int] | None:
+    """Return (clean_count, total_count) for simulations, or None if unreadable."""
+    try:
+        raw: object = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Warning: could not inspect results file {results_path}: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    sims = raw.get("simulations")
+    if not isinstance(sims, list):
+        return None
+    clean = 0
+    for sim in sims:
+        if not isinstance(sim, dict):
+            continue
+        has_error = bool(sim.get("error"))
+        is_infra = sim.get("termination_reason") == "infra_error"
+        if not has_error and not is_infra:
+            clean += 1
+    return clean, len(sims)
 
 
 def _get_git_commit() -> str:
@@ -221,6 +289,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory for run metadata JSON (default: evals/results/raw).",
     )
     parser.add_argument(
+        "--pace-rpm",
+        type=int,
+        default=DEFAULT_PACE_RPM,
+        help=f"Max LLM requests per minute (default: {DEFAULT_PACE_RPM}; 0 disables pacing).",
+    )
+    parser.add_argument(
+        "--pace-tpm",
+        type=int,
+        default=DEFAULT_PACE_TPM,
+        help=f"Max rolling 60s input tokens per minute (default: {DEFAULT_PACE_TPM}).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Pass --dry-run to tau2 (no provider calls or simulation writes).",
@@ -232,6 +312,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
     try:
+        if args.pace_rpm < 0:
+            raise ValueError(f"pace_rpm must be >= 0, got {args.pace_rpm}")
+        if args.pace_tpm <= 0:
+            raise ValueError(f"pace_tpm must be > 0, got {args.pace_tpm}")
         split = load_split(args.split_path)
         selected_ids = select_dev_task_ids(
             split,
@@ -249,15 +333,21 @@ def main(argv: list[str] | None = None) -> int:
             communicate_scorer=args.communicate_scorer,
             save_to=save_to,
             dry_run=args.dry_run,
+            pace_rpm=args.pace_rpm,
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    tau2_exe = shutil.which("tau2")
-    if tau2_exe is None:
-        print("Error: 'tau2' executable not found on PATH", file=sys.stderr)
-        return 1
+    use_pacer = args.pace_rpm > 0 and not args.dry_run
+    if use_pacer:
+        exec_command = command
+    else:
+        tau2_exe = shutil.which("tau2")
+        if tau2_exe is None:
+            print("Error: 'tau2' executable not found on PATH", file=sys.stderr)
+            return 1
+        exec_command = [tau2_exe, *command[1:]]
 
     started_at = datetime.now(UTC).isoformat()
     metadata: dict[str, Any] = {
@@ -270,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
         "communicate_scorer": args.communicate_scorer,
         "prompt_version": args.prompt_version,
         "seed": args.seed,
+        "pace_rpm": args.pace_rpm,
+        "pace_tpm": args.pace_tpm,
         "task_ids": selected_ids,
         "command": command,
         "dry_run": bool(args.dry_run),
@@ -285,10 +377,30 @@ def main(argv: list[str] | None = None) -> int:
 
     env = dict(os.environ)
     env.setdefault("TAU2_DATA_DIR", str(args.data_dir))
+    if use_pacer:
+        env["TAU2_PACE_RPM"] = str(args.pace_rpm)
+        env["TAU2_PACE_TPM"] = str(args.pace_tpm)
 
-    exec_command = [tau2_exe, *command[1:]]
     proc = subprocess.run(exec_command, env=env, check=False)  # noqa: S603
     print(f"Metadata written to {meta_path}")
+
+    if not args.dry_run:
+        results_path = _locate_results_file(Path(env["TAU2_DATA_DIR"]), args.data_dir, save_to)
+        if results_path.is_file():
+            tau2_paced = _load_tau2_paced()
+            if tau2_paced.sanitize_results_file(results_path):
+                print(f"Redacted secret-like strings in {results_path}")
+            counts = _count_clean_simulations(results_path)
+            if counts is not None:
+                clean_count, total_count = counts
+                if total_count > 0 and clean_count == 0:
+                    print(
+                        f"Error: 0/{total_count} simulations evaluated cleanly "
+                        "(all ended with error or infra_error)",
+                        file=sys.stderr,
+                    )
+                    return 2
+
     return proc.returncode
 
 
