@@ -189,7 +189,7 @@ def _count_clean_simulations(results_path: Path) -> tuple[int, int] | None:
         if not isinstance(sim, dict):
             continue
         has_error = bool(sim.get("error"))
-        is_infra = sim.get("termination_reason") == "infra_error"
+        is_infra = sim.get("termination_reason") in {"infra_error", "infrastructure_error"}
         if not has_error and not is_infra:
             clean += 1
     return clean, len(sims)
