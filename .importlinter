@@ -1,0 +1,14 @@
+[importlinter]
+root_package = resolvedesk_core
+include_external_packages = True
+
+[importlinter:contract:core-no-infra]
+name = resolvedesk_core must stay free of web, cloud, and database packages
+type = forbidden
+source_modules =
+    resolvedesk_core
+forbidden_modules =
+    fastapi
+    boto3
+    sqlalchemy
+    langfuse
