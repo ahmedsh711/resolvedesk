@@ -419,8 +419,13 @@ def test_event_from_message_dict_handles_user_single_and_multi_tool() -> None:
         {
             "role": "tool",
             "tool_messages": [
-                {"id": "t1", "tool_name": "tool_a", "content": "a" * 400, "error": False},
-                {"id": "t2", "tool_name": "tool_b", "content": "b" * 400, "error": True},
+                {"id": "t1", "tool_name": "tool_a", "content": "a" * 800, "error": False},
+                {
+                    "id": "t2",
+                    "tool_name": "tool_b",
+                    "content": "Database timeout",
+                    "error": True,
+                },
             ],
         }
     )
@@ -428,8 +433,9 @@ def test_event_from_message_dict_handles_user_single_and_multi_tool() -> None:
     assert multi_evt.call_id == "t1,t2"
     assert multi_evt.tool_name == "tool_a,tool_b"
     assert multi_evt.ok is False
-    assert len(multi_evt.summary) == 600
+    assert len(multi_evt.summary) <= 600
     assert "[tool_a]" in multi_evt.summary
+    assert "[tool_b ERROR] Database timeout" in multi_evt.summary
 
     multi_ok = adapter.event_from_message_dict(
         {
@@ -629,3 +635,269 @@ def test_full_offline_turn_cycle_and_step_limit_handover() -> None:
     assert pay3["tool_calls"][0]["name"] == "transfer_to_human_agents"
     assert pay3["tool_calls"][0]["arguments"]["reason"] == "technical_system_error"
     assert "max_steps" in pay3["tool_calls"][0]["arguments"]["summary"]
+
+
+def test_resolve_provider_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    gem_key = "".join(["gem", "_", "test", "_", "key1"])
+    or_key = "".join(["or", "_", "test", "_", "key2"])
+
+    monkeypatch.setenv("GEMINI_API_KEY", gem_key)
+    monkeypatch.setenv("OPENROUTER_API_KEY", or_key)
+
+    assert adapter._resolve_provider_config("gemini/gemini-3.5-flash-lite") == (
+        "gemini-3.5-flash-lite",
+        adapter.GEMINI_OPENAI_BASE_URL,
+        gem_key,
+    )
+    assert adapter._resolve_provider_config("openrouter/anthropic/claude-3.5-sonnet") == (
+        "anthropic/claude-3.5-sonnet",
+        adapter.OPENROUTER_BASE_URL,
+        or_key,
+    )
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        adapter._resolve_provider_config("gemini/gemini-3.5-flash-lite")
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
+        adapter._resolve_provider_config("openrouter/openai/gpt-4o-mini")
+
+    for bad_llm in ("openai/gpt-4o", "gpt-4o", "", "   "):
+        with pytest.raises(ValueError):
+            adapter._resolve_provider_config(bad_llm)
+
+
+def _make_fake_client(outcomes: list[Any]) -> tuple[Any, list[dict[str, Any]]]:
+    from types import SimpleNamespace
+
+    calls: list[dict[str, Any]] = []
+
+    def create(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        outcome = outcomes[len(calls) - 1]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    return client, calls
+
+
+def _make_chat_response(
+    content: str = '{"ok": true}', prompt: int = 30, completion: int = 10
+) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        usage=SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion),
+        model="fake-resolved-model",
+    )
+
+
+def test_paced_openai_model_port_max_rpm_zero_bypasses_pacer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    fake_key = "".join(["fake", "_", "zero", "_", "rpm"])
+    sleeps: list[float] = []
+
+    monkeypatch.setenv("GEMINI_API_KEY", fake_key)
+    monkeypatch.setenv("TAU2_PACE_RPM", "0")
+    port = adapter.PacedOpenAIModelPort.from_llm_name("gemini/gemini-3.5-flash-lite")
+    assert port.max_rpm == 0
+    assert port._pacer is None
+
+    port.sleeper = sleeps.append
+    client, calls = _make_fake_client([_make_chat_response(), _make_chat_response()])
+    port._client = client
+
+    resp1 = port.generate([ModelMessage(role="user", content="hi")])
+    resp2 = port.generate([ModelMessage(role="user", content="again")])
+    assert resp1.content == '{"ok": true}'
+    assert resp2.model == "fake-resolved-model"
+    assert len(calls) == 2
+    assert sleeps == []
+    assert port.total_sleep_seconds == pytest.approx(0.0)
+
+
+def test_paced_openai_model_port_429_retry_daily_quota_network_and_empty_choices() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    fake_secret = "".join(["sec", "_", "redacted", "_", "8888"])
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    class _RateLimitError(Exception):
+        pass
+
+    _RateLimitError.__name__ = "RateLimitError"
+
+    class _ServiceUnavailableError(Exception):
+        pass
+
+    _ServiceUnavailableError.__name__ = "ServiceUnavailableError"
+
+    # 1. Transient 429 retry then success, tracking retryDelay + buffer sleep.
+    port = adapter.PacedOpenAIModelPort(
+        model="gemini-3.5-flash-lite",
+        base_url=adapter.GEMINI_OPENAI_BASE_URL,
+        api_key=fake_secret,
+        max_rpm=0,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
+    client, calls = _make_fake_client(
+        [
+            _RateLimitError(f'429 RESOURCE_EXHAUSTED {{"retryDelay": "4s"}} ?key={fake_secret}'),
+            _make_chat_response(content='{"step": 2}'),
+        ]
+    )
+    port._client = client
+    resp = port.generate([ModelMessage(role="user", content="hello")], response_schema={})
+    assert resp.content == '{"step": 2}'
+    assert len(calls) == 2
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert sleeps == [pytest.approx(6.0)]
+    assert port.total_sleep_seconds == pytest.approx(6.0)
+
+    # 2. Daily quota stops immediately, redacts secret, and drops __cause__ (from None).
+    sleeps.clear()
+    port_daily = adapter.PacedOpenAIModelPort(
+        model="gemini-3.5-flash-lite",
+        base_url=adapter.GEMINI_OPENAI_BASE_URL,
+        api_key=fake_secret,
+        max_rpm=0,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
+    daily_client, daily_calls = _make_fake_client(
+        [_RateLimitError(f"429 RequestsPerDay exceeded api_key={fake_secret}")]
+    )
+    port_daily._client = daily_client
+    with pytest.raises(RuntimeError, match="rate limit") as daily_exc:
+        port_daily.generate([ModelMessage(role="user", content="hello")])
+    assert len(daily_calls) == 1
+    assert sleeps == []
+    assert fake_secret not in str(daily_exc.value)
+    assert "api_key=[REDACTED]" in str(daily_exc.value)
+    assert daily_exc.value.__cause__ is None
+
+    # 3. Transient 5xx/network error retries with 5.0s backoff and tracks sleep.
+    sleeps.clear()
+    port_net = adapter.PacedOpenAIModelPort(
+        model="gemini-3.5-flash-lite",
+        base_url=adapter.GEMINI_OPENAI_BASE_URL,
+        api_key=fake_secret,
+        max_rpm=0,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
+    net_client, net_calls = _make_fake_client(
+        [
+            _ServiceUnavailableError(f"503 Service Unavailable ?key={fake_secret}"),
+            _make_chat_response(content="recovered"),
+        ]
+    )
+    port_net._client = net_client
+    net_resp = port_net.generate([ModelMessage(role="user", content="hello")])
+    assert net_resp.content == "recovered"
+    assert len(net_calls) == 2
+    assert sleeps == [pytest.approx(5.0)]
+    assert port_net.total_sleep_seconds == pytest.approx(5.0)
+
+    # 4. Non-retryable error redacts secret with from None.
+    port_err = adapter.PacedOpenAIModelPort(
+        model="gemini-3.5-flash-lite",
+        base_url=adapter.GEMINI_OPENAI_BASE_URL,
+        api_key=fake_secret,
+        max_rpm=0,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
+    err_client, _ = _make_fake_client([ValueError(f"401 bad Bearer {fake_secret}")])
+    port_err._client = err_client
+    with pytest.raises(RuntimeError, match="Model request failed") as err_exc:
+        port_err.generate([ModelMessage(role="user", content="hello")])
+    assert fake_secret not in str(err_exc.value)
+    assert "Bearer [REDACTED]" in str(err_exc.value)
+    assert err_exc.value.__cause__ is None
+
+    # 5. Empty choices raises RuntimeError.
+    from types import SimpleNamespace
+
+    port_empty = adapter.PacedOpenAIModelPort(
+        model="gemini-3.5-flash-lite",
+        base_url=adapter.GEMINI_OPENAI_BASE_URL,
+        api_key=fake_secret,
+        max_rpm=0,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
+    empty_client, _ = _make_fake_client([SimpleNamespace(choices=[], usage=None, model="x")])
+    port_empty._client = empty_client
+    with pytest.raises(RuntimeError, match="no choices"):
+        port_empty.generate([ModelMessage(role="user", content="hello")])
+
+
+def test_paced_openai_model_port_tracks_pacer_wait_sleep_seconds() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    # RPM=6 -> 10.0s min spacing between calls.
+    port = adapter.PacedOpenAIModelPort(
+        model="gemini-3.5-flash-lite",
+        base_url=adapter.GEMINI_OPENAI_BASE_URL,
+        api_key="dummy-key-value",
+        max_rpm=6,
+        max_tpm=100_000,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
+    client, _ = _make_fake_client([_make_chat_response(), _make_chat_response()])
+    port._client = client
+
+    port.generate([ModelMessage(role="user", content="first")])
+    assert port.total_sleep_seconds == pytest.approx(0.0)
+    port.generate([ModelMessage(role="user", content="second")])
+    assert sleeps == [pytest.approx(10.0)]
+    assert port.total_sleep_seconds == pytest.approx(10.0)
+
+
+def test_adapter_main_skips_litellm_pacer_when_pace_rpm_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    events: list[str] = []
+
+    class _FakePaced:
+        @staticmethod
+        def install_litellm_pacer(*args: Any, **kwargs: Any) -> None:
+            events.append("install_pacer")
+
+    fake_cli = ModuleType("tau2.cli")
+    fake_cli.main = lambda: events.append("cli_main")  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("TAU2_PACE_RPM", "0")
+    monkeypatch.setattr(adapter, "_load_tau2_paced", lambda: _FakePaced())
+    monkeypatch.setattr(adapter, "register_resolvedesk_agent", lambda: events.append("register"))
+    monkeypatch.setitem(sys.modules, "tau2.cli", fake_cli)
+
+    adapter.main()
+    assert events == ["register", "cli_main"]

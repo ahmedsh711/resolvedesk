@@ -201,7 +201,11 @@ def event_from_message_dict(message: dict[str, Any]) -> Event:
             tool_names: list[str] = []
             parts: list[str] = []
             all_ok = True
-            for item in tool_messages:
+            count = len(tool_messages)
+            separator = "\n"
+            available = max(0, MAX_OBSERVATION_SUMMARY_CHARS - len(separator) * (count - 1))
+            base_budget, remainder = divmod(available, count)
+            for idx, item in enumerate(tool_messages):
                 if not isinstance(item, dict):
                     raise ValueError("Each item in tool_messages must be a dict")
                 item_id = str(item.get("id") or "")
@@ -212,8 +216,9 @@ def event_from_message_dict(message: dict[str, Any]) -> Event:
                     tool_names.append(item_name)
                 if bool(item.get("error", False)):
                     all_ok = False
-                parts.append(_format_single_tool_summary(item))
-            combined = "\n".join(parts)[:MAX_OBSERVATION_SUMMARY_CHARS]
+                item_budget = base_budget + (1 if idx < remainder else 0)
+                parts.append(_format_single_tool_summary(item)[:item_budget])
+            combined = separator.join(parts)[:MAX_OBSERVATION_SUMMARY_CHARS]
             return ToolResultEvent(
                 call_id=",".join(call_ids),
                 tool_name=",".join(tool_names),
@@ -416,13 +421,29 @@ class PacedOpenAIModelPort:
     max_tpm: int = DEFAULT_PACE_TPM
     max_429_retries: int = DEFAULT_MAX_429_RETRIES
     max_network_retries: int = DEFAULT_MAX_NETWORK_RETRIES
+    clock: Callable[[], float] = time.monotonic
+    sleeper: Callable[[float], None] = time.sleep
     _client: Any = field(default=None, init=False, repr=False)
     _pacer: Any = field(default=None, init=False, repr=False)
     _paced_mod: ModuleType = field(init=False, repr=False)
+    _total_sleep_seconds: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
         self._paced_mod = _load_tau2_paced()
-        self._pacer = self._paced_mod.RatePacer(self.max_rpm, self.max_tpm)
+        if self.max_rpm > 0:
+            self._pacer = self._paced_mod.RatePacer(
+                self.max_rpm,
+                self.max_tpm,
+                clock=self.clock,
+                sleeper=self.sleeper,
+            )
+        else:
+            self._pacer = None
+
+    @property
+    def total_sleep_seconds(self) -> float:
+        """Cumulative seconds spent in pacing waits and retry backoffs."""
+        return self._total_sleep_seconds
 
     @classmethod
     def from_llm_name(
@@ -447,8 +468,8 @@ class PacedOpenAIModelPort:
             model=model,
             base_url=base_url,
             api_key=api_key,
-            max_rpm=max(1, rpm),
-            max_tpm=max(1, tpm),
+            max_rpm=rpm,
+            max_tpm=max(1, tpm) if rpm > 0 else tpm,
         )
 
     def _get_client(self) -> Any:
@@ -460,6 +481,11 @@ class PacedOpenAIModelPort:
                 max_retries=0,
             )
         return self._client
+
+    def _sleep(self, seconds: float) -> None:
+        if seconds > 0.0:
+            self.sleeper(seconds)
+            self._total_sleep_seconds += seconds
 
     def generate(
         self,
@@ -482,10 +508,12 @@ class PacedOpenAIModelPort:
         client = self._get_client()
         rate_limit_attempt = 0
         network_attempt = 0
-        start_ts = time.monotonic()
+        start_ts = self.clock()
 
         while True:
-            self._pacer.wait_before_call(estimated)
+            if self._pacer is not None:
+                slept = float(self._pacer.wait_before_call(estimated))
+                self._total_sleep_seconds += max(0.0, slept)
             try:
                 response = client.chat.completions.create(**payload)
             except Exception as exc:
@@ -507,7 +535,7 @@ class PacedOpenAIModelPort:
                             file=sys.stderr,
                             flush=True,
                         )
-                        time.sleep(delay)
+                        self._sleep(delay)
                         continue
                     raise RuntimeError(f"Model request failed (rate limit): {msg}") from None
                 if (
@@ -524,11 +552,11 @@ class PacedOpenAIModelPort:
                         file=sys.stderr,
                         flush=True,
                     )
-                    time.sleep(delay)
+                    self._sleep(delay)
                     continue
                 raise RuntimeError(f"Model request failed: {msg}") from None
 
-            end_ts = time.monotonic()
+            end_ts = self.clock()
             choices = getattr(response, "choices", None)
             if not choices:
                 raise RuntimeError("Model response contained no choices")
@@ -537,7 +565,8 @@ class PacedOpenAIModelPort:
             usage = getattr(response, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-            self._pacer.record_tokens(prompt_tokens, reserved_tokens=estimated)
+            if self._pacer is not None:
+                self._pacer.record_tokens(prompt_tokens, reserved_tokens=estimated)
             model_name = str(getattr(response, "model", None) or self.model)
             return ModelResponse(
                 content=content,
@@ -617,11 +646,18 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
             if effective_retriever is None and domain_policy.strip():
                 effective_retriever = LocalKeywordPolicyRetriever.from_policy_text(domain_policy)
 
+            if hasattr(model, "total_sleep_seconds"):
+                def active_clock() -> float:
+                    return time.monotonic() - float(model.total_sleep_seconds)
+            else:
+                active_clock = time.monotonic
+
             self._core = ResolveDeskAgentCore(
                 model=model,
                 tools=tool_specs,
                 retriever=effective_retriever,
                 limits=limits,
+                clock=active_clock,
             )
 
         def is_stop(self, message: Any) -> bool:
@@ -748,12 +784,13 @@ def register_resolvedesk_agent() -> None:
 
 
 def main() -> None:
-    """Install LiteLLM pacing for user_llm, register 'resolvedesk', and run tau2.cli."""
-    tau2_paced = _load_tau2_paced()
+    """Install LiteLLM pacing for user_llm when enabled, register 'resolvedesk', and run cli."""
     max_rpm = int(os.getenv("TAU2_PACE_RPM", str(DEFAULT_PACE_RPM)))
     max_tpm = int(os.getenv("TAU2_PACE_TPM", str(DEFAULT_PACE_TPM)))
     max_429_retries = int(os.getenv("TAU2_MAX_429_RETRIES", str(DEFAULT_MAX_429_RETRIES)))
-    tau2_paced.install_litellm_pacer(max_rpm, max_tpm, max_429_retries)
+    if max_rpm > 0:
+        tau2_paced = _load_tau2_paced()
+        tau2_paced.install_litellm_pacer(max_rpm, max_tpm, max_429_retries)
 
     register_resolvedesk_agent()
     tau2_cli: Any = importlib.import_module("tau2.cli")
