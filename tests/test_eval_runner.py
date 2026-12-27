@@ -697,3 +697,94 @@ def test_install_litellm_pacer_retries_redacts_and_forces_zero_num_retries(
     assert async_exc_info.value.__cause__ is not None
     assert fake_secret not in str(async_exc_info.value.__cause__)
     assert "?key=[REDACTED]" in str(async_exc_info.value.__cause__)
+
+
+def test_is_transient_network_error() -> None:
+    paced = _load_script("rd_tau2_paced", "tau2_paced.py")
+
+    class _APIConnectionError(Exception):
+        pass
+
+    _APIConnectionError.__name__ = "APIConnectionError"
+
+    assert paced.is_transient_network_error(_APIConnectionError("network down"), "network down")
+    assert paced.is_transient_network_error(
+        RuntimeError("dns"), "[Errno 11001] getaddrinfo failed"
+    )
+    assert paced.is_transient_network_error(RuntimeError("tcp"), "Connection reset by peer")
+    assert paced.is_transient_network_error(
+        RuntimeError("dns"), "Temporary failure: temporarily unavailable"
+    )
+    assert paced.is_transient_network_error(RuntimeError("dns"), "Name or service not known")
+
+    assert not paced.is_transient_network_error(ValueError("bad input"), "bad input")
+    assert not paced.is_transient_network_error(
+        RuntimeError("401 Unauthorized"), "401 Unauthorized: invalid api key"
+    )
+
+
+def test_install_litellm_pacer_retries_transient_network_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    paced = _load_script("rd_tau2_paced", "tau2_paced.py")
+    fake_secret = "".join(["net", "_", "tok", "_", "55555"])
+    sync_sleeps: list[float] = []
+    async_sleeps: list[float] = []
+    sync_calls: list[dict[str, Any]] = []
+    async_calls: list[dict[str, Any]] = []
+
+    def fake_sync_sleep(seconds: float) -> None:
+        sync_sleeps.append(seconds)
+
+    async def fake_async_sleep(seconds: float) -> None:
+        async_sleeps.append(seconds)
+
+    class _APIConnectionError(Exception):
+        pass
+
+    _APIConnectionError.__name__ = "APIConnectionError"
+
+    def fake_completion(*args: Any, **kwargs: Any) -> Any:
+        sync_calls.append(dict(kwargs))
+        if len(sync_calls) == 1:
+            raise _APIConnectionError(
+                f"[Errno 11001] getaddrinfo failed https://example.invalid?key={fake_secret}"
+            )
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=19))
+
+    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
+        async_calls.append(dict(kwargs))
+        raise _APIConnectionError(
+            f"[Errno 11001] getaddrinfo failed https://example.invalid?key={fake_secret}"
+        )
+
+    fake_litellm = ModuleType("litellm")
+    fake_litellm.completion = fake_completion  # type: ignore[attr-defined]
+    fake_litellm.acompletion = fake_acompletion  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    monkeypatch.setattr(paced.time, "sleep", fake_sync_sleep)
+    monkeypatch.setattr(asyncio, "sleep", fake_async_sleep)
+
+    paced.install_litellm_pacer(max_rpm=600, max_tpm=100_000, max_429_retries=3)
+
+    # Sync: retries transient network error once with 5.0s wait and succeeds on second call
+    resp = fake_litellm.completion(messages=[{"role": "user", "content": "hi"}], num_retries=3)
+    assert resp.usage.prompt_tokens == 19
+    assert len(sync_calls) == 2
+    assert all(call["num_retries"] == 0 for call in sync_calls)
+    assert sync_sleeps == [pytest.approx(5.0)]
+
+    # Async: exhausts 3 retries ([5.0, 10.0, 20.0], 4 total calls) and raises sanitized error
+    with pytest.raises(_APIConnectionError) as exc_info:
+        asyncio.run(
+            fake_litellm.acompletion(messages=[{"role": "user", "content": "hi"}], num_retries=3)
+        )
+    assert len(async_calls) == 4
+    assert all(call["num_retries"] == 0 for call in async_calls)
+    assert async_sleeps == [pytest.approx(5.0), pytest.approx(10.0), pytest.approx(20.0)]
+    assert fake_secret not in str(exc_info.value)
+    assert "?key=[REDACTED]" in str(exc_info.value)

@@ -22,9 +22,21 @@ from typing import Any
 DEFAULT_PACE_RPM = 12
 DEFAULT_PACE_TPM = 200_000
 DEFAULT_MAX_429_RETRIES = 6
+DEFAULT_MAX_NETWORK_RETRIES = 3
 _WINDOW_SECONDS = 60.0
 _FALLBACK_BACKOFFS: tuple[float, ...] = (15.0, 30.0, 60.0, 60.0, 60.0, 60.0)
+_NETWORK_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 10.0, 20.0)
 _RETRY_BUFFER_SECONDS = 2.0
+
+_NETWORK_ERROR_NAMES: frozenset[str] = frozenset(
+    {"APIConnectionError", "ConnectError", "ReadTimeout", "TimeoutException"}
+)
+_NETWORK_ERROR_SUBSTRINGS: tuple[str, ...] = (
+    "getaddrinfo failed",
+    "connection reset",
+    "temporarily unavailable",
+    "name or service not known",
+)
 
 _QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s\"'<>\\]+", re.IGNORECASE)
 _API_KEY_RE = re.compile(r"((?:^|[\s?&,;\"'])api_key=)[^&\s\"'<>\\,;]+", re.IGNORECASE)
@@ -71,6 +83,14 @@ def is_rate_limit_error(exc: Exception, error_text: str) -> bool:
         return True
     lowered = error_text.lower()
     return "429" in lowered or "resource_exhausted" in lowered or "rate limit" in lowered
+
+
+def is_transient_network_error(exc: BaseException, error_text: str) -> bool:
+    """Return True when an exception represents a transient network or DNS error."""
+    if type(exc).__name__ in _NETWORK_ERROR_NAMES:
+        return True
+    lowered = error_text.lower()
+    return any(substring in lowered for substring in _NETWORK_ERROR_SUBSTRINGS)
 
 
 def estimate_input_tokens(kwargs: dict[str, Any]) -> int:
@@ -225,14 +245,17 @@ def install_litellm_pacer(
     max_rpm: int,
     max_tpm: int,
     max_429_retries: int = DEFAULT_MAX_429_RETRIES,
+    max_network_retries: int = DEFAULT_MAX_NETWORK_RETRIES,
 ) -> None:
-    """Patch litellm.completion and litellm.acompletion with pacing and 429 retries.
+    """Patch litellm.completion and litellm.acompletion with pacing and retries.
 
     Must be called before importing tau2.cli because tau2.utils.llm_utils imports
     litellm.completion directly at module import time.
     """
     if max_429_retries < 0:
         raise ValueError(f"max_429_retries must be >= 0, got {max_429_retries}")
+    if max_network_retries < 0:
+        raise ValueError(f"max_network_retries must be >= 0, got {max_network_retries}")
 
     litellm: Any = importlib.import_module("litellm")
     orig_completion = litellm.completion
@@ -243,22 +266,36 @@ def install_litellm_pacer(
         call_kwargs = dict(kwargs)
         call_kwargs["num_retries"] = 0
         estimated = estimate_input_tokens(call_kwargs)
-        for attempt in range(max_429_retries + 1):
+        rate_limit_attempt = 0
+        network_attempt = 0
+        while True:
             pacer.wait_before_call(estimated)
             try:
                 response = orig_completion(*args, **call_kwargs)
             except Exception as exc:
                 msg = redact_secrets(str(exc))
                 _sanitize_exception_in_place(exc)
-                if (
-                    is_rate_limit_error(exc, msg)
-                    and not is_daily_quota_error(msg)
-                    and attempt < max_429_retries
-                ):
-                    delay = _compute_retry_delay(msg, attempt)
+                if is_rate_limit_error(exc, msg):
+                    if not is_daily_quota_error(msg) and rate_limit_attempt < max_429_retries:
+                        delay = _compute_retry_delay(msg, rate_limit_attempt)
+                        rate_limit_attempt += 1
+                        print(
+                            f"[tau2_paced] 429 rate limit, retrying call in {delay:.1f}s "
+                            f"(attempt {rate_limit_attempt}/{max_429_retries})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise
+                if is_transient_network_error(exc, msg) and network_attempt < max_network_retries:
+                    network_attempt += 1
+                    delay = _NETWORK_BACKOFF_SECONDS[
+                        min(network_attempt - 1, len(_NETWORK_BACKOFF_SECONDS) - 1)
+                    ]
                     print(
-                        f"[tau2_paced] 429 rate limit, retrying call in {delay:.1f}s "
-                        f"(attempt {attempt + 1}/{max_429_retries})",
+                        f"[tau2_paced] transient network error, retrying call in {delay:.1f}s "
+                        f"(attempt {network_attempt}/{max_network_retries})",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -269,28 +306,41 @@ def install_litellm_pacer(
             if actual is not None:
                 pacer.record_tokens(actual, reserved_tokens=estimated)
             return response
-        raise RuntimeError("Unreachable retry loop exit")
 
     async def paced_acompletion(*args: Any, **kwargs: Any) -> Any:
         call_kwargs = dict(kwargs)
         call_kwargs["num_retries"] = 0
         estimated = estimate_input_tokens(call_kwargs)
-        for attempt in range(max_429_retries + 1):
+        rate_limit_attempt = 0
+        network_attempt = 0
+        while True:
             await asyncio.to_thread(pacer.wait_before_call, estimated)
             try:
                 response = await orig_acompletion(*args, **call_kwargs)
             except Exception as exc:
                 msg = redact_secrets(str(exc))
                 _sanitize_exception_in_place(exc)
-                if (
-                    is_rate_limit_error(exc, msg)
-                    and not is_daily_quota_error(msg)
-                    and attempt < max_429_retries
-                ):
-                    delay = _compute_retry_delay(msg, attempt)
+                if is_rate_limit_error(exc, msg):
+                    if not is_daily_quota_error(msg) and rate_limit_attempt < max_429_retries:
+                        delay = _compute_retry_delay(msg, rate_limit_attempt)
+                        rate_limit_attempt += 1
+                        print(
+                            f"[tau2_paced] 429 rate limit, retrying call in {delay:.1f}s "
+                            f"(attempt {rate_limit_attempt}/{max_429_retries})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise
+                if is_transient_network_error(exc, msg) and network_attempt < max_network_retries:
+                    network_attempt += 1
+                    delay = _NETWORK_BACKOFF_SECONDS[
+                        min(network_attempt - 1, len(_NETWORK_BACKOFF_SECONDS) - 1)
+                    ]
                     print(
-                        f"[tau2_paced] 429 rate limit, retrying call in {delay:.1f}s "
-                        f"(attempt {attempt + 1}/{max_429_retries})",
+                        f"[tau2_paced] transient network error, retrying call in {delay:.1f}s "
+                        f"(attempt {network_attempt}/{max_network_retries})",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -301,7 +351,6 @@ def install_litellm_pacer(
             if actual is not None:
                 pacer.record_tokens(actual, reserved_tokens=estimated)
             return response
-        raise RuntimeError("Unreachable retry loop exit")
 
     litellm.completion = paced_completion
     litellm.acompletion = paced_acompletion
