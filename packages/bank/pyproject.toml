@@ -3,6 +3,7 @@ name = "resolvedesk-bank"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "resolvedesk-core",
     "sqlalchemy>=2.0,<3",
     "psycopg[binary]>=3.2,<4",
     "alembic>=1.14,<2",

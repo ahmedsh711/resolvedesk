@@ -139,7 +139,7 @@ def test_dev_only_guard_blocks_val_test_without_echoing_ids(tmp_path: Path) -> N
     assert [t.task_id for t in limited] == ["dev_task_01", "dev_task_02"]
 
     subset = mod.load_dev_retrieval_tasks(
-        tasks_path, split_path, task_ids=["dev_task_03", "dev_task_01"]
+        tasks_path, split_path, task_ids=["dev_task_03", "dev_task_01", "dev_task_03"]
     )
     assert [t.task_id for t in subset] == ["dev_task_03", "dev_task_01"]
 
@@ -346,8 +346,8 @@ def test_cli_dry_run_and_bm25_baseline_and_unwired_mode(
     assert report["mrr"] == pytest.approx(1.0)
     capsys.readouterr()
 
-    # Unwired Postgres modes exit non-zero cleanly
-    rc_unwired = mod.main(
+    # Postgres modes require a database URL when not in --dry-run mode.
+    rc_missing_db = mod.main(
         [
             "--mode",
             "hybrid_rrf",
@@ -357,7 +357,327 @@ def test_cli_dry_run_and_bm25_baseline_and_unwired_mode(
             str(tasks_path),
             "--documents-dir",
             str(docs_dir),
+            "--database-url",
+            "",
         ]
     )
-    assert rc_unwired != 0
-    assert "hybrid_rrf" in capsys.readouterr().err
+    assert rc_missing_db != 0
+    err_missing_db = capsys.readouterr().err
+    assert "hybrid_rrf" in err_missing_db
+    assert "DATABASE_URL" in err_missing_db
+
+
+def test_postgres_dry_run_and_duplicate_task_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_eval_retrieval()
+    split_path, _, _ = _write_synthetic_fixture(tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    # Vector/hybrid dry-run resolves default embedding model without DB URL or model load.
+    rc_hybrid = mod.main(
+        [
+            "--mode",
+            "hybrid_rrf",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tmp_path / "missing_tasks.json"),
+            "--documents-dir",
+            str(tmp_path / "missing_docs"),
+            "--task-ids",
+            "dev_task_01",
+            "dev_task_02",
+            "dev_task_01",
+            "--dry-run",
+        ]
+    )
+    assert rc_hybrid == 0
+    hybrid_payload = json.loads(capsys.readouterr().out)
+    assert hybrid_payload["dry_run"] is True
+    assert hybrid_payload["mode"] == "hybrid_rrf"
+    assert hybrid_payload["embedding_model"] == "BAAI/bge-small-en-v1.5"
+    assert hybrid_payload["num_tasks"] == 2
+
+    # FTS dry-run keeps embedding_model empty.
+    rc_fts = mod.main(
+        [
+            "--mode",
+            "fts",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tmp_path / "missing_tasks.json"),
+            "--documents-dir",
+            str(tmp_path / "missing_docs"),
+            "--dry-run",
+        ]
+    )
+    assert rc_fts == 0
+    fts_payload = json.loads(capsys.readouterr().out)
+    assert fts_payload["embedding_model"] == ""
+
+
+def test_postgres_cli_wiring_with_fakes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import dataclass
+
+    mod = _load_eval_retrieval()
+    split_path, tasks_path, docs_dir = _write_synthetic_fixture(tmp_path)
+
+    events: dict[str, Any] = {
+        "embedders": [],
+        "rerankers": [],
+        "ingest_calls": [],
+        "retriever_kwargs": [],
+        "disposed": 0,
+    }
+
+    @dataclass(frozen=True)
+    class _FakeStats:
+        inserted: int
+        updated: int
+        skipped: int
+        deleted: int
+        chunks_written: int
+
+    @dataclass(frozen=True)
+    class _FakePassage:
+        chunk_id: str
+        doc_id: str
+        title: str
+        text: str
+        score: float
+        version: int
+
+    class _FakeSessionCtx:
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _FakeEngine:
+        def dispose(self) -> None:
+            events["disposed"] += 1
+
+    class _FakeEmbedder:
+        def __init__(
+            self,
+            *,
+            model_name: str,
+            batch_size: int = 32,
+            cache_dir: str | None = None,
+        ) -> None:
+            events["embedders"].append(
+                {"model_name": model_name, "batch_size": batch_size, "cache_dir": cache_dir}
+            )
+            self.model_name = model_name
+
+    class _FakeReranker:
+        def __init__(self, *, model_name: str, cache_dir: str | None = None) -> None:
+            events["rerankers"].append({"model_name": model_name, "cache_dir": cache_dir})
+            self.model_name = model_name
+
+    class _FakeRetriever:
+        def __init__(self, session_factory: object, **kwargs: Any) -> None:
+            events["retriever_kwargs"].append(kwargs)
+
+        def search(self, query: str, *, top_k: int = 10) -> list[_FakePassage]:
+            lower = query.lower()
+            if "wire" in lower:
+                return [
+                    _FakePassage("doc_wire::c0", "doc_wire", "Wire", "text", 0.9, 1),
+                    _FakePassage("doc_fees::c0", "doc_fees", "Fees", "text", 0.5, 1),
+                ][:top_k]
+            if "card" in lower:
+                return [_FakePassage("doc_card::c0", "doc_card", "Card", "text", 0.8, 1)][:top_k]
+            return [
+                _FakePassage("doc_overdraft::c0", "doc_overdraft", "Overdraft", "text", 0.7, 1)
+            ][:top_k]
+
+    def _fake_ingest(session: object, documents: list[Any], **kwargs: Any) -> _FakeStats:
+        events["ingest_calls"].append({"doc_count": len(documents), **kwargs})
+        if len(events["ingest_calls"]) == 1:
+            return _FakeStats(
+                inserted=len(documents),
+                updated=0,
+                skipped=0,
+                deleted=0,
+                chunks_written=len(documents),
+            )
+        return _FakeStats(
+            inserted=0,
+            updated=0,
+            skipped=len(documents),
+            deleted=0,
+            chunks_written=0,
+        )
+
+    fake_bank = ModuleType("resolvedesk_bank")
+    fake_bank.FastEmbedTextEmbedder = _FakeEmbedder  # type: ignore[attr-defined]
+    fake_bank.FastEmbedReranker = _FakeReranker  # type: ignore[attr-defined]
+    fake_bank.PostgresPolicyRetriever = _FakeRetriever  # type: ignore[attr-defined]
+    fake_bank.create_bank_engine = lambda url: _FakeEngine()  # type: ignore[attr-defined]
+    fake_bank.create_session_factory = (  # type: ignore[attr-defined]
+        lambda engine: lambda: _FakeSessionCtx()
+    )
+    fake_bank.ingest_policy_documents = _fake_ingest  # type: ignore[attr-defined]
+    fake_bank.load_tau2_policy_documents = (  # type: ignore[attr-defined]
+        mod.load_policy_documents
+    )
+    monkeypatch.setitem(sys.modules, "resolvedesk_bank", fake_bank)
+
+    out_json = tmp_path / "results" / "hybrid.json"
+    rc = mod.main(
+        [
+            "--mode",
+            "hybrid_rrf",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tasks_path),
+            "--documents-dir",
+            str(docs_dir),
+            "--database-url",
+            "postgresql+psycopg://localhost/testdb",
+            "--chunk-strategy",
+            "split",
+            "--max-words",
+            "120",
+            "--overlap-words",
+            "20",
+            "--embedding-model",
+            "custom/embed",
+            "--reranker-model",
+            "custom/rerank",
+            "--rerank-top-n",
+            "15",
+            "--rrf-k",
+            "40",
+            "--candidate-limit",
+            "50",
+            "--delete-missing",
+            "--verify-idempotency",
+            "--batch-size",
+            "16",
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["mode"] == "hybrid_rrf"
+    assert payload["model_name"] == "custom/embed + custom/rerank"
+    assert payload["chunk_strategy"] == "split"
+    assert payload["recall_at_10"] == pytest.approx(1.0)
+    assert payload["mrr"] == pytest.approx(1.0)
+    assert payload["idempotency_check"] == {
+        "passed": True,
+        "second_pass_stats": {
+            "inserted": 0,
+            "updated": 0,
+            "skipped": 4,
+            "deleted": 0,
+            "chunks_written": 0,
+        },
+    }
+    assert events["disposed"] == 1
+    assert events["embedders"] == [
+        {"model_name": "custom/embed", "batch_size": 16, "cache_dir": str(tmp_path / "cache")}
+    ]
+    assert events["rerankers"] == [
+        {"model_name": "custom/rerank", "cache_dir": str(tmp_path / "cache")}
+    ]
+    assert len(events["ingest_calls"]) == 2
+    assert events["ingest_calls"][0]["chunk_strategy"] == "split"
+    assert events["ingest_calls"][0]["max_words"] == 120
+    assert events["ingest_calls"][0]["overlap_words"] == 20
+    assert events["ingest_calls"][0]["delete_missing"] is True
+    assert events["retriever_kwargs"][0]["rrf_k"] == 40
+    assert events["retriever_kwargs"][0]["candidate_limit"] == 50
+    assert events["retriever_kwargs"][0]["rerank_top_n"] == 15
+    capsys.readouterr()
+
+    # FTS mode must not instantiate embedder or reranker when omitted.
+    rc_fts = mod.main(
+        [
+            "--mode",
+            "fts",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tasks_path),
+            "--documents-dir",
+            str(docs_dir),
+            "--database-url",
+            "postgresql+psycopg://localhost/testdb",
+        ]
+    )
+    assert rc_fts == 0
+    fts_payload = json.loads(capsys.readouterr().out)
+    assert fts_payload["model_name"] == "postgres-fts"
+    assert "idempotency_check" not in fts_payload
+    assert len(events["embedders"]) == 1
+    assert len(events["rerankers"]) == 1
+    assert events["disposed"] == 2
+    assert events["ingest_calls"][2]["embedder"] is None
+
+
+def test_postgres_cli_scrubs_credentials_and_validates_numeric_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_eval_retrieval()
+    split_path, tasks_path, docs_dir = _write_synthetic_fixture(tmp_path)
+
+    fake_bank = ModuleType("resolvedesk_bank")
+
+    def _boom(url: str) -> None:
+        raise RuntimeError(f"failed connecting to {url}")
+
+    fake_bank.FastEmbedTextEmbedder = object  # type: ignore[attr-defined]
+    fake_bank.FastEmbedReranker = object  # type: ignore[attr-defined]
+    fake_bank.PostgresPolicyRetriever = object  # type: ignore[attr-defined]
+    fake_bank.create_bank_engine = _boom  # type: ignore[attr-defined]
+    fake_bank.create_session_factory = lambda e: e  # type: ignore[attr-defined]
+    fake_bank.ingest_policy_documents = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_bank.load_tau2_policy_documents = mod.load_policy_documents  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "resolvedesk_bank", fake_bank)
+
+    rc = mod.main(
+        [
+            "--mode",
+            "fts",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tasks_path),
+            "--documents-dir",
+            str(docs_dir),
+            "--database-url",
+            "postgresql+psycopg://alice:supersecretpass@localhost:5432/bank",
+        ]
+    )
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "supersecretpass" not in err
+    assert "***:***" in err
+
+    rc_bad = mod.main(
+        [
+            "--mode",
+            "fts",
+            "--split-path",
+            str(split_path),
+            "--max-words",
+            "50",
+            "--overlap-words",
+            "50",
+            "--dry-run",
+        ]
+    )
+    assert rc_bad != 0
+    assert "overlap_words" in capsys.readouterr().err

@@ -959,6 +959,7 @@ dependencies = [
     { name = "pgvector" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
+    { name = "resolvedesk-core" },
     { name = "sqlalchemy" },
 ]
 
@@ -969,6 +970,7 @@ requires-dist = [
     { name = "pgvector", specifier = ">=0.3,<1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pydantic", specifier = ">=2.10,<3" },
+    { name = "resolvedesk-core", editable = "packages/core" },
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
 ]
 

@@ -25,6 +25,8 @@ DEFAULT_TOP_K = 10
 DEFAULT_MODE = "bm25_baseline"
 BM25_MODEL_NAME = "okapi-bm25-pure-python"
 WHOLE_DOC_CHUNK_STRATEGY = "whole_doc"
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+CHUNK_STRATEGIES = ("whole_doc", "split")
 SUPPORTED_MODES = (
     "bm25_baseline",
     "fts",
@@ -33,9 +35,8 @@ SUPPORTED_MODES = (
     "bm25",
     "hybrid_bm25_rrf",
 )
-UNWIRED_POSTGRES_MODES = frozenset(
-    {"fts", "vector", "hybrid_rrf", "bm25", "hybrid_bm25_rrf"}
-)
+POSTGRES_MODES = frozenset({"fts", "vector", "hybrid_rrf", "bm25", "hybrid_bm25_rrf"})
+VECTOR_MODES = frozenset({"vector", "hybrid_rrf", "hybrid_bm25_rrf"})
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 EVALS_DIR = SCRIPT_DIR.parent
@@ -47,6 +48,7 @@ DEFAULT_TASKS_PATH = DEFAULT_DATA_DIR / DOMAIN_DIR / "tasks.json"
 DEFAULT_DOCUMENTS_DIR = DEFAULT_DATA_DIR / DOMAIN_DIR / "documents"
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+:[^/@\s]+@")
 
 
 @dataclass(frozen=True)
@@ -122,9 +124,10 @@ class RetrievalEvalReport:
     cost_usd: float
     index_time_s: float
     tasks: tuple[TaskEvalResult, ...]
+    idempotency_check: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "mode": self.mode,
             "model_name": self.model_name,
             "chunk_strategy": self.chunk_strategy,
@@ -141,6 +144,9 @@ class RetrievalEvalReport:
             "index_time_s": self.index_time_s,
             "tasks": [task.to_dict() for task in self.tasks],
         }
+        if self.idempotency_check is not None:
+            payload["idempotency_check"] = self.idempotency_check
+        return payload
 
 
 def load_dev_split_ids(split_path: Path) -> set[str]:
@@ -171,7 +177,7 @@ def _validate_requested_dev_ids(
         if tid not in dev_ids:
             raise ValueError("Refusing to load task ID outside the dev split")
         validated.append(tid)
-    return validated
+    return list(dict.fromkeys(validated))
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -446,6 +452,7 @@ def evaluate_retriever(
     chunk_strategy: str = WHOLE_DOC_CHUNK_STRATEGY,
     cost_usd: float = 0.0,
     index_time_s: float = 0.0,
+    idempotency_check: dict[str, Any] | None = None,
 ) -> RetrievalEvalReport:
     """Evaluate search_fn across dev tasks and return aggregate and per-task metrics."""
     if top_k < 1:
@@ -505,7 +512,37 @@ def evaluate_retriever(
         cost_usd=cost_usd,
         index_time_s=index_time_s,
         tasks=tuple(per_task),
+        idempotency_check=idempotency_check,
     )
+
+
+def _scrub_url_credentials(message: str) -> str:
+    return _URL_CREDENTIALS_RE.sub("://***:***@", message)
+
+
+def _format_postgres_model_name(
+    mode: str,
+    *,
+    embedding_model: str,
+    reranker_model: str,
+) -> str:
+    if mode in VECTOR_MODES:
+        base = embedding_model
+    elif mode == "fts":
+        base = "postgres-fts"
+    else:
+        base = "pg-textsearch-bm25"
+    return f"{base} + {reranker_model}" if reranker_model else base
+
+
+def _stats_to_dict(stats: Any) -> dict[str, int]:
+    return {
+        "inserted": int(stats.inserted),
+        "updated": int(stats.updated),
+        "skipped": int(stats.skipped),
+        "deleted": int(stats.deleted),
+        "chunks_written": int(stats.chunks_written),
+    }
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -579,7 +616,222 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path to write the JSON evaluation report.",
     )
+    parser.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv("DATABASE_URL", ""),
+        help="PostgreSQL connection URL for Postgres retrieval modes (defaults to DATABASE_URL).",
+    )
+    parser.add_argument(
+        "--chunk-strategy",
+        choices=CHUNK_STRATEGIES,
+        default=WHOLE_DOC_CHUNK_STRATEGY,
+        help=f"Policy chunking strategy (default: {WHOLE_DOC_CHUNK_STRATEGY}).",
+    )
+    parser.add_argument(
+        "--max-words",
+        type=int,
+        default=220,
+        help="Maximum words per chunk when --chunk-strategy=split (default: 220).",
+    )
+    parser.add_argument(
+        "--overlap-words",
+        type=int,
+        default=40,
+        help="Overlapping words between adjacent split chunks (default: 40).",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        type=str,
+        default="",
+        help=(
+            f"Embedding model name for vector/hybrid modes "
+            f"(default: {DEFAULT_EMBEDDING_MODEL} for vector/hybrid modes, empty for fts/bm25)."
+        ),
+    )
+    parser.add_argument(
+        "--reranker-model",
+        type=str,
+        default="",
+        help="Optional cross-encoder reranker model name.",
+    )
+    parser.add_argument(
+        "--rerank-top-n",
+        type=int,
+        default=30,
+        help="Maximum candidates passed to the reranker (default: 30).",
+    )
+    parser.add_argument(
+        "--rrf-k",
+        type=int,
+        default=60,
+        help="Reciprocal Rank Fusion constant k (default: 60).",
+    )
+    parser.add_argument(
+        "--candidate-limit",
+        type=int,
+        default=60,
+        help="Per-leg candidate limit for hybrid RRF search (default: 60).",
+    )
+    parser.add_argument(
+        "--bm25-index",
+        type=str,
+        default="",
+        help="Optional pg_textsearch BM25 index name.",
+    )
+    parser.add_argument(
+        "--delete-missing",
+        action="store_true",
+        help="Delete indexed policy documents absent from --documents-dir during ingestion.",
+    )
+    parser.add_argument(
+        "--verify-idempotency",
+        action="store_true",
+        help="Re-run policy ingestion immediately after indexing and record second-pass stats.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=32,
+        help="Embedding batch size (default: 32).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=str,
+        default="",
+        help="Optional local cache directory for embedding and reranker models.",
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def _run_postgres_mode(
+    mode: str,
+    *,
+    tasks: Sequence[RetrievalTask],
+    documents_dir: Path,
+    top_k: int,
+    database_url: str,
+    chunk_strategy: str,
+    max_words: int,
+    overlap_words: int,
+    embedding_model: str,
+    reranker_model: str,
+    rerank_top_n: int,
+    rrf_k: int,
+    candidate_limit: int,
+    bm25_index: str,
+    delete_missing: bool,
+    verify_idempotency: bool,
+    batch_size: int,
+    cache_dir: str,
+) -> RetrievalEvalReport:
+    if not database_url.strip():
+        raise ValueError(
+            f"Mode '{mode}' requires a PostgreSQL URL via --database-url or DATABASE_URL."
+        )
+
+    from resolvedesk_bank import (
+        FastEmbedReranker,
+        FastEmbedTextEmbedder,
+        PostgresPolicyRetriever,
+        create_bank_engine,
+        create_session_factory,
+        ingest_policy_documents,
+        load_tau2_policy_documents,
+    )
+
+    documents = load_tau2_policy_documents(documents_dir)
+    resolved_cache_dir = cache_dir.strip() or None
+    embedder = (
+        FastEmbedTextEmbedder(
+            model_name=embedding_model,
+            batch_size=batch_size,
+            cache_dir=resolved_cache_dir,
+        )
+        if mode in VECTOR_MODES
+        else None
+    )
+    reranker = (
+        FastEmbedReranker(
+            model_name=reranker_model,
+            cache_dir=resolved_cache_dir,
+        )
+        if reranker_model
+        else None
+    )
+
+    engine = create_bank_engine(database_url)
+    try:
+        session_factory = create_session_factory(engine)
+        t0 = time.perf_counter()
+        with session_factory() as session:
+            ingest_policy_documents(
+                session,
+                documents,
+                embedder=embedder,
+                chunk_strategy=chunk_strategy,  # type: ignore[arg-type]
+                max_words=max_words,
+                overlap_words=overlap_words,
+                delete_missing=delete_missing,
+            )
+        index_time_s = time.perf_counter() - t0
+
+        idempotency_check: dict[str, Any] | None = None
+        if verify_idempotency:
+            with session_factory() as session:
+                second_stats = ingest_policy_documents(
+                    session,
+                    documents,
+                    embedder=embedder,
+                    chunk_strategy=chunk_strategy,  # type: ignore[arg-type]
+                    max_words=max_words,
+                    overlap_words=overlap_words,
+                    delete_missing=delete_missing,
+                )
+            idempotency_check = {
+                "passed": (
+                    second_stats.inserted == 0
+                    and second_stats.updated == 0
+                    and second_stats.deleted == 0
+                    and second_stats.chunks_written == 0
+                    and second_stats.skipped == len(documents)
+                ),
+                "second_pass_stats": _stats_to_dict(second_stats),
+            }
+
+        retriever = PostgresPolicyRetriever(
+            session_factory,
+            mode=mode,  # type: ignore[arg-type]
+            embedder=embedder,
+            reranker=reranker,
+            rrf_k=rrf_k,
+            candidate_limit=candidate_limit,
+            rerank_top_n=rerank_top_n,
+            bm25_index=bm25_index.strip() or None,
+        )
+
+        def _search(query: str, k: int) -> list[RetrievedDoc]:
+            passages = retriever.search(query, top_k=k)
+            return [RetrievedDoc(doc_id=p.doc_id, score=p.score) for p in passages]
+
+        model_name = _format_postgres_model_name(
+            mode,
+            embedding_model=embedding_model,
+            reranker_model=reranker_model,
+        )
+        return evaluate_retriever(
+            tasks,
+            _search,
+            top_k=top_k,
+            mode=mode,
+            model_name=model_name,
+            chunk_strategy=chunk_strategy,
+            cost_usd=0.0,
+            index_time_s=index_time_s,
+            idempotency_check=idempotency_check,
+        )
+    finally:
+        engine.dispose()
 
 
 def _run_mode(
@@ -588,6 +840,20 @@ def _run_mode(
     tasks: Sequence[RetrievalTask],
     documents_dir: Path,
     top_k: int,
+    database_url: str = "",
+    chunk_strategy: str = WHOLE_DOC_CHUNK_STRATEGY,
+    max_words: int = 220,
+    overlap_words: int = 40,
+    embedding_model: str = "",
+    reranker_model: str = "",
+    rerank_top_n: int = 30,
+    rrf_k: int = 60,
+    candidate_limit: int = 60,
+    bm25_index: str = "",
+    delete_missing: bool = False,
+    verify_idempotency: bool = False,
+    batch_size: int = 32,
+    cache_dir: str = "",
 ) -> RetrievalEvalReport:
     if mode == "bm25_baseline":
         documents = load_policy_documents(documents_dir)
@@ -604,9 +870,26 @@ def _run_mode(
             cost_usd=0.0,
             index_time_s=index_time_s,
         )
-    if mode in UNWIRED_POSTGRES_MODES:
-        raise NotImplementedError(
-            f"Mode '{mode}' is not implemented yet; Postgres retrieval modes are wired later."
+    if mode in POSTGRES_MODES:
+        return _run_postgres_mode(
+            mode,
+            tasks=tasks,
+            documents_dir=documents_dir,
+            top_k=top_k,
+            database_url=database_url,
+            chunk_strategy=chunk_strategy,
+            max_words=max_words,
+            overlap_words=overlap_words,
+            embedding_model=embedding_model,
+            reranker_model=reranker_model,
+            rerank_top_n=rerank_top_n,
+            rrf_k=rrf_k,
+            candidate_limit=candidate_limit,
+            bm25_index=bm25_index,
+            delete_missing=delete_missing,
+            verify_idempotency=verify_idempotency,
+            batch_size=batch_size,
+            cache_dir=cache_dir,
         )
     raise ValueError(f"Unsupported mode: {mode}")
 
@@ -619,6 +902,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(f"limit must be >= 1, got {args.limit}")
         if args.top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {args.top_k}")
+        if args.max_words < 1:
+            raise ValueError(f"max_words must be >= 1, got {args.max_words}")
+        if not (0 <= args.overlap_words < args.max_words):
+            raise ValueError("overlap_words must satisfy 0 <= overlap_words < max_words")
+        if args.batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {args.batch_size}")
+        if args.rrf_k < 1:
+            raise ValueError(f"rrf_k must be >= 1, got {args.rrf_k}")
+        if args.candidate_limit < 1:
+            raise ValueError(f"candidate_limit must be >= 1, got {args.candidate_limit}")
+        if args.rerank_top_n < 1:
+            raise ValueError(f"rerank_top_n must be >= 1, got {args.rerank_top_n}")
+
+        raw_embedding_model = args.embedding_model.strip()
+        resolved_embedding_model = (
+            (raw_embedding_model or DEFAULT_EMBEDDING_MODEL)
+            if args.mode in VECTOR_MODES
+            else ""
+        )
+        resolved_reranker_model = args.reranker_model.strip()
 
         dev_ids = load_dev_split_ids(args.split_path)
         if args.task_ids is not None:
@@ -632,6 +935,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary: dict[str, Any] = {
                 "dry_run": True,
                 "mode": args.mode,
+                "chunk_strategy": (
+                    WHOLE_DOC_CHUNK_STRATEGY
+                    if args.mode == "bm25_baseline"
+                    else args.chunk_strategy
+                ),
+                "embedding_model": resolved_embedding_model,
+                "reranker_model": resolved_reranker_model,
                 "num_tasks": len(selected_ids),
                 "top_k": args.top_k,
                 "cost_usd": 0.0,
@@ -646,10 +956,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(summary, indent=2))
             return 0
 
-        if args.mode in UNWIRED_POSTGRES_MODES:
-            raise NotImplementedError(
-                f"Mode '{args.mode}' is not implemented yet; Postgres retrieval modes "
-                "are wired later."
+        if args.mode in POSTGRES_MODES and not args.database_url.strip():
+            raise ValueError(
+                f"Mode '{args.mode}' requires a PostgreSQL URL via --database-url or DATABASE_URL."
             )
 
         tasks = load_dev_retrieval_tasks(
@@ -663,12 +972,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             tasks=tasks,
             documents_dir=args.documents_dir,
             top_k=args.top_k,
+            database_url=args.database_url,
+            chunk_strategy=args.chunk_strategy,
+            max_words=args.max_words,
+            overlap_words=args.overlap_words,
+            embedding_model=resolved_embedding_model,
+            reranker_model=resolved_reranker_model,
+            rerank_top_n=args.rerank_top_n,
+            rrf_k=args.rrf_k,
+            candidate_limit=args.candidate_limit,
+            bm25_index=args.bm25_index,
+            delete_missing=args.delete_missing,
+            verify_idempotency=args.verify_idempotency,
+            batch_size=args.batch_size,
+            cache_dir=args.cache_dir,
         )
-    except NotImplementedError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except (OSError, RuntimeError, json.JSONDecodeError, ValueError) as exc:
+        print(f"Error: {_scrub_url_credentials(str(exc))}", file=sys.stderr)
         return 1
 
     payload = report.to_dict()

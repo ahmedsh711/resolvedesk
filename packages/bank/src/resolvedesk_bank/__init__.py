@@ -1,6 +1,7 @@
 """ResolveDesk bank domain and service package."""
 
 from resolvedesk_bank.db import create_bank_engine, create_session_factory
+from resolvedesk_bank.embeddings import FastEmbedReranker, FastEmbedTextEmbedder
 from resolvedesk_bank.errors import (
     BankError,
     IdempotencyConflictError,
@@ -18,6 +19,14 @@ from resolvedesk_bank.models import (
     IdempotencyRecord,
     Transaction,
     utcnow,
+)
+from resolvedesk_bank.policy_ingestion import (
+    IngestionStats,
+    PolicyDocumentInput,
+    chunk_policy_text,
+    compute_content_hash,
+    ingest_policy_documents,
+    load_tau2_policy_documents,
 )
 from resolvedesk_bank.policy_models import PolicyChunk, PolicyDocument
 from resolvedesk_bank.policy_search import (
@@ -63,13 +72,17 @@ __all__ = [
     "Dispute",
     "DisputeResult",
     "DisputeSummary",
+    "FastEmbedReranker",
+    "FastEmbedTextEmbedder",
     "IdempotencyConflictError",
     "IdempotencyRecord",
+    "IngestionStats",
     "InsufficientFundsError",
     "InvalidStateError",
     "NotFoundError",
     "PolicyChunk",
     "PolicyDocument",
+    "PolicyDocumentInput",
     "PostgresPolicyRetriever",
     "RefundResult",
     "SearchMode",
@@ -79,6 +92,8 @@ __all__ = [
     "ValidationError",
     "__version__",
     "build_tsquery_expression",
+    "chunk_policy_text",
+    "compute_content_hash",
     "create_bank_engine",
     "create_session_factory",
     "file_dispute",
@@ -86,9 +101,11 @@ __all__ = [
     "freeze_card",
     "get_cards",
     "get_customer_accounts",
+    "ingest_policy_documents",
     "issue_fee_refund",
     "list_disputes",
     "list_transactions",
+    "load_tau2_policy_documents",
     "transfer_between_own_accounts",
     "utcnow",
 ]
