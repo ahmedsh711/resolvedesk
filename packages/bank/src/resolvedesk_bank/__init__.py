@@ -29,10 +29,22 @@ from resolvedesk_bank.schemas import (
     TransactionSummary,
     TransferResult,
 )
+from resolvedesk_bank.service import (
+    MAX_FEE_REFUND_MINOR,
+    file_dispute,
+    freeze_card,
+    get_cards,
+    get_customer_accounts,
+    issue_fee_refund,
+    list_disputes,
+    list_transactions,
+    transfer_between_own_accounts,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "MAX_FEE_REFUND_MINOR",
     "Account",
     "AccountSummary",
     "BankError",
@@ -57,5 +69,13 @@ __all__ = [
     "__version__",
     "create_bank_engine",
     "create_session_factory",
+    "file_dispute",
+    "freeze_card",
+    "get_cards",
+    "get_customer_accounts",
+    "issue_fee_refund",
+    "list_disputes",
+    "list_transactions",
+    "transfer_between_own_accounts",
     "utcnow",
 ]
