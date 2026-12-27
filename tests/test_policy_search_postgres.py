@@ -143,12 +143,14 @@ def test_policy_schema_migration_round_trip(postgres_url: str) -> None:
         tables_after_upgrade = _existing_public_tables(engine)
         assert {"policy_documents", "policy_chunks"}.issubset(tables_after_upgrade)
 
-        command.downgrade(cfg, "0001")
-        tables_after_downgrade = _existing_public_tables(engine)
-        assert "policy_documents" not in tables_after_downgrade
-        assert "policy_chunks" not in tables_after_downgrade
+        try:
+            command.downgrade(cfg, "0001")
+            tables_after_downgrade = _existing_public_tables(engine)
+            assert "policy_documents" not in tables_after_downgrade
+            assert "policy_chunks" not in tables_after_downgrade
+        finally:
+            command.upgrade(cfg, "head")
 
-        command.upgrade(cfg, "head")
         tables_after_reupgrade = _existing_public_tables(engine)
         assert {"policy_documents", "policy_chunks"}.issubset(tables_after_reupgrade)
 

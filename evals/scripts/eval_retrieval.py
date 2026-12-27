@@ -48,7 +48,8 @@ DEFAULT_TASKS_PATH = DEFAULT_DATA_DIR / DOMAIN_DIR / "tasks.json"
 DEFAULT_DOCUMENTS_DIR = DEFAULT_DATA_DIR / DOMAIN_DIR / "documents"
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+:[^/@\s]+@")
+_URL_CREDENTIALS_RE = re.compile(r"://([^/@\s]+)@")
+_URL_PASSWORD_PARAM_RE = re.compile(r"(?i)([?&]password=)[^&\s'\"]+")
 
 
 @dataclass(frozen=True)
@@ -517,7 +518,11 @@ def evaluate_retriever(
 
 
 def _scrub_url_credentials(message: str) -> str:
-    return _URL_CREDENTIALS_RE.sub("://***:***@", message)
+    scrubbed = _URL_CREDENTIALS_RE.sub(
+        lambda match: "://***:***@" if ":" in match.group(1) else "://***@",
+        message,
+    )
+    return _URL_PASSWORD_PARAM_RE.sub(r"\1***", scrubbed)
 
 
 def _format_postgres_model_name(
@@ -739,6 +744,7 @@ def _run_postgres_mode(
         ingest_policy_documents,
         load_tau2_policy_documents,
     )
+    from sqlalchemy.exc import SQLAlchemyError
 
     documents = load_tau2_policy_documents(documents_dir)
     resolved_cache_dir = cache_dir.strip() or None
@@ -760,8 +766,9 @@ def _run_postgres_mode(
         else None
     )
 
-    engine = create_bank_engine(database_url)
+    engine: Any = None
     try:
+        engine = create_bank_engine(database_url)
         session_factory = create_session_factory(engine)
         t0 = time.perf_counter()
         with session_factory() as session:
@@ -830,8 +837,11 @@ def _run_postgres_mode(
             index_time_s=index_time_s,
             idempotency_check=idempotency_check,
         )
+    except SQLAlchemyError as exc:
+        raise RuntimeError(_scrub_url_credentials(str(exc))) from None
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
 
 def _run_mode(

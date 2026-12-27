@@ -630,23 +630,29 @@ def test_postgres_cli_wiring_with_fakes(
 def test_postgres_cli_scrubs_credentials_and_validates_numeric_flags(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from sqlalchemy.exc import SQLAlchemyError
+
     mod = _load_eval_retrieval()
     split_path, tasks_path, docs_dir = _write_synthetic_fixture(tmp_path)
 
+    class _FakeOperationalError(SQLAlchemyError):
+        pass
+
     fake_bank = ModuleType("resolvedesk_bank")
 
-    def _boom(url: str) -> None:
-        raise RuntimeError(f"failed connecting to {url}")
+    def _boom_sqlalchemy(url: str) -> None:
+        raise _FakeOperationalError(f"failed connecting to {url}")
 
     fake_bank.FastEmbedTextEmbedder = object  # type: ignore[attr-defined]
     fake_bank.FastEmbedReranker = object  # type: ignore[attr-defined]
     fake_bank.PostgresPolicyRetriever = object  # type: ignore[attr-defined]
-    fake_bank.create_bank_engine = _boom  # type: ignore[attr-defined]
+    fake_bank.create_bank_engine = _boom_sqlalchemy  # type: ignore[attr-defined]
     fake_bank.create_session_factory = lambda e: e  # type: ignore[attr-defined]
     fake_bank.ingest_policy_documents = lambda *a, **kw: None  # type: ignore[attr-defined]
     fake_bank.load_tau2_policy_documents = mod.load_policy_documents  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "resolvedesk_bank", fake_bank)
 
+    # SQLAlchemyError with user:pass URL
     rc = mod.main(
         [
             "--mode",
@@ -662,9 +668,47 @@ def test_postgres_cli_scrubs_credentials_and_validates_numeric_flags(
         ]
     )
     assert rc != 0
-    err = capsys.readouterr().err
-    assert "supersecretpass" not in err
-    assert "***:***" in err
+    captured = capsys.readouterr()
+    assert "supersecretpass" not in captured.err
+    assert "supersecretpass" not in captured.out
+    assert "***:***" in captured.err
+
+    # SQLAlchemyError with single-token URL and password= query param
+    def _boom_token_and_query(url: str) -> None:
+        raise _FakeOperationalError(
+            "conn failed: postgresql://tokensecret@db:5432/bank?sslmode=require&password=qssecret"
+        )
+
+    fake_bank.create_bank_engine = _boom_token_and_query  # type: ignore[attr-defined]
+    rc_tok = mod.main(
+        [
+            "--mode",
+            "fts",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tasks_path),
+            "--documents-dir",
+            str(docs_dir),
+            "--database-url",
+            "postgresql+psycopg://localhost:5432/bank",
+        ]
+    )
+    assert rc_tok != 0
+    captured_tok = capsys.readouterr()
+    assert "tokensecret" not in captured_tok.err
+    assert "tokensecret" not in captured_tok.out
+    assert "qssecret" not in captured_tok.err
+    assert "qssecret" not in captured_tok.out
+    assert "://***@db:5432/bank?sslmode=require&password=***" in captured_tok.err
+
+    # Non-URL text stays intact
+    assert mod._scrub_url_credentials("invalid password=literal value") == (
+        "invalid password=literal value"
+    )
+    assert mod._scrub_url_credentials("contact user@example.com") == (
+        "contact user@example.com"
+    )
 
     rc_bad = mod.main(
         [
