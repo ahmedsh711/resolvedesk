@@ -2,8 +2,13 @@
 name = "resolvedesk-evals"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "tau2[knowledge]",
+]
 
 [tool.uv]
 package = false
 exclude-newer = "2026-12-20T00:00:00Z"
+
+[tool.uv.sources]
+tau2 = { git = "https://github.com/sierra-research/tau2-bench.git", rev = "989d3285ae669e49503324bdb9981bf14fccedeb" }

@@ -22,3 +22,7 @@ node_modules/
 
 # Logs
 logs/
+
+# Evaluation benchmark data & raw outputs
+evals/.vendor/
+evals/results/raw/
