@@ -26,7 +26,7 @@ uv --directory evals run python scripts/run_baseline.py --agent-llm gemini/gemin
 | Run | Repo commit | Model | Pacing | Tasks | Evaluated | Infra errors | Pass^1 | Wilson 95% CI | Billed cost | Notes |
 |---|---|---|---|---:|---:|---:|---|---|---|---|
 | `baseline_bm25_smoke_1` | `389066d` | `gemini/gemini-2.5-flash` | none | 1 | 0 | 1 | 0/1 (0.0%) | [0.0%, 79.3%] | $0.00 | HTTP 404: model deprecated for new keys |
-| `baseline_bm25_smoke_35lite` | `389066d` | `gemini/gemini-3.5-flash-lite` | none | 1 | 0 | 1 | 0/1 (0.0%) | [0.0%, 79.3%] | $0.00 | HTTP 429: hit 15 RPM and 250k TPM unpaced |
+| `baseline_bm25_smoke_35lite` | `389066d` | `gemini/gemini-3.5-flash-lite` | none | 1 | 0 | 1 | 0/1 (0.0%) | [0.0%, 79.3%] | $0.00 | HTTP 429: hit 15 RPM free-tier limit unpaced (attempt 1 hit 250k TPM) |
 | `baseline_bm25_smoke_35lite_paced` | `913126d` | `gemini/gemini-3.5-flash-lite` | 12 RPM / 200k TPM | 1 | 1 | 0 | 0/1 (0.0%) | [0.0%, 79.3%] | $0.00 | `task_091` finished (`295.8s`, `798,746` tokens, actions `8/25`) |
 | `baseline_bm25_dev10_35lite` | `913126d` | `gemini/gemini-3.5-flash-lite` | 12 RPM / 200k TPM | 10 | 6 | 4 | 0/6 (0.0%) | [0.0%, 39.0%] | $0.00 | 0 rate-limit errors; 4 DNS/503 errors (`task_019`, `task_031`, `task_038`, `task_066`) |
 | `baseline_bm25_dev10_35lite_retry` | `b6c2c0c` | `gemini/gemini-3.5-flash-lite` | 12 RPM / 200k TPM + net/503 retry | 4 | 3 | 1 | 0/3 (0.0%) | [0.0%, 56.1%] | $0.00 | 3 finished; `task_066` stopped at 500 req/day free-tier cap |
@@ -42,7 +42,8 @@ Combined counts use the 6 completed tasks from `baseline_bm25_dev10_35lite` plus
 | Pass^1 (all 10 dev) | 0/10 (0.0%) | Wilson 95% CI: `[0.0%, 27.8%]` |
 | Pass^k (k > 1) | not measured | Single trial only |
 | DB match (9 evaluated) | 1/9 (11.1%) | `task_012` only |
-| Write actions matched (`tau2`) | 7/52 (13.5%) | `4/38` initial + `3/14` retry |
+| Write actions matched (`tau2`) | 7/52 (13.5%) | `4/38` initial + `3/14` retry (write-only) |
+| All action checks matched (`tau2`) | 9/73 (12.3%) | `4/53` initial + `5/20` retry (read + write; matches per-task column) |
 | Wrong / extra write actions | 3 tasks with wrong/extra DB writes | `task_002` wrong card; `task_031` fabricated last4 `"0000"`; `task_038` disputed 2 legitimate charges + fabricated last4 `"4928"` on 5 calls |
 | Unrequested transfers | 7 calls across 5/9 tasks (55.6%) | `task_065` (3x), `task_068`, `task_074`, `task_091`, `task_038`; `task_012` missed its expected transfer |
 | False blocks / correct blocks | not measured | Action gate is built in Phase 4 |
@@ -52,7 +53,7 @@ Combined counts use the 6 completed tasks from `baseline_bm25_dev10_35lite` plus
 
 ## Per-Task Results
 
-| Task | Run | Duration | DB match | Actions | BM25 hit | Primary failure | Secondary failure |
+| Task | Run | Duration | DB match | All action checks | BM25 hit | Primary failure | Secondary failure |
 |---|---|---:|---|---|---|---|---|
 | `task_002` | `dev10` | 60.65s | false | 0/1 | 1/6 | `reasoning` | `search`, `missing question` |
 | `task_012` | `dev10` | 44.34s | true | 0/1 | 0/1 | `search` | `reasoning` |
