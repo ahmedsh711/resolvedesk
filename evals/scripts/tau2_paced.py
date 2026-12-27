@@ -26,7 +26,8 @@ _WINDOW_SECONDS = 60.0
 _FALLBACK_BACKOFFS: tuple[float, ...] = (15.0, 30.0, 60.0, 60.0, 60.0, 60.0)
 _RETRY_BUFFER_SECONDS = 2.0
 
-_QUERY_KEY_RE = re.compile(r"([?&](?:key|api_key)=)[^&\s\"'<>\\]+", re.IGNORECASE)
+_QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s\"'<>\\]+", re.IGNORECASE)
+_API_KEY_RE = re.compile(r"((?:^|[\s?&,;\"'])api_key=)[^&\s\"'<>\\,;]+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE)
 _GOOGLE_KEY_RE = re.compile(r"AIza[A-Za-z0-9_-]{20,}")
 
@@ -43,8 +44,9 @@ _DAILY_QUOTA_RE = re.compile(
 
 
 def redact_secrets(text: str) -> str:
-    """Scrub query-string API keys, Bearer tokens, and Google API key patterns."""
+    """Scrub query-string API keys, bare api_key=, Bearer tokens, and Google API key patterns."""
     redacted = _QUERY_KEY_RE.sub(r"\1[REDACTED]", text)
+    redacted = _API_KEY_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
     return _GOOGLE_KEY_RE.sub("[REDACTED]", redacted)
 
@@ -178,17 +180,30 @@ def sanitize_results_file(path: Path) -> bool:
     return True
 
 
-def _sanitize_exception_in_place(exc: Exception) -> None:
-    if exc.args:
-        exc.args = tuple(
-            redact_secrets(arg) if isinstance(arg, str) else arg for arg in exc.args
-        )
-    message = getattr(exc, "message", None)
-    if isinstance(message, str):
-        try:
-            exc.message = redact_secrets(message)  # type: ignore[attr-defined]
-        except (AttributeError, TypeError):
-            pass
+def _sanitize_exception_in_place(exc: BaseException) -> None:
+    """Redact secrets on an exception and all chained __cause__/__context__ exceptions."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if current.args:
+            current.args = tuple(
+                redact_secrets(arg) if isinstance(arg, str) else arg for arg in current.args
+            )
+        message = getattr(current, "message", None)
+        if isinstance(message, str):
+            try:
+                current.message = redact_secrets(message)  # type: ignore[attr-defined]
+            except (AttributeError, TypeError):
+                pass
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
 
 
 def _compute_retry_delay(error_text: str, attempt: int) -> float:
@@ -225,11 +240,13 @@ def install_litellm_pacer(
     pacer = RatePacer(max_rpm, max_tpm)
 
     def paced_completion(*args: Any, **kwargs: Any) -> Any:
-        estimated = estimate_input_tokens(kwargs)
+        call_kwargs = dict(kwargs)
+        call_kwargs["num_retries"] = 0
+        estimated = estimate_input_tokens(call_kwargs)
         for attempt in range(max_429_retries + 1):
             pacer.wait_before_call(estimated)
             try:
-                response = orig_completion(*args, **kwargs)
+                response = orig_completion(*args, **call_kwargs)
             except Exception as exc:
                 msg = redact_secrets(str(exc))
                 _sanitize_exception_in_place(exc)
@@ -255,11 +272,13 @@ def install_litellm_pacer(
         raise RuntimeError("Unreachable retry loop exit")
 
     async def paced_acompletion(*args: Any, **kwargs: Any) -> Any:
-        estimated = estimate_input_tokens(kwargs)
+        call_kwargs = dict(kwargs)
+        call_kwargs["num_retries"] = 0
+        estimated = estimate_input_tokens(call_kwargs)
         for attempt in range(max_429_retries + 1):
             await asyncio.to_thread(pacer.wait_before_call, estimated)
             try:
-                response = await orig_acompletion(*args, **kwargs)
+                response = await orig_acompletion(*args, **call_kwargs)
             except Exception as exc:
                 msg = redact_secrets(str(exc))
                 _sanitize_exception_in_place(exc)

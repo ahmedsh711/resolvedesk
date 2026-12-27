@@ -348,24 +348,31 @@ def test_redact_secrets_scrubs_query_keys_bearer_and_aiza() -> None:
     paced = _load_script("rd_tau2_paced", "tau2_paced.py")
     query_val = "".join(["tok", "_", "qval", "_", "12345"])
     api_val = "".join(["tok", "_", "aval", "_", "67890"])
+    bare_api_val = "".join(["tok", "_", "bare", "_", "24680"])
     bearer_val = ".".join(["hdr", "body", "sig99"])
     google_val = "AI" + "za" + ("AbCdEf1234" * 3) + "XYZ"
 
     raw = (
-        f"GET https://example.invalid/v1/models?key={query_val}&foo=bar "
+        f"GET https://example.invalid/v1/models?key={query_val}&sort_key=created_at "
         f"and https://example.invalid/x?api_key={api_val} "
+        f"env api_key={bare_api_val}; "
         f"Authorization: Bearer {bearer_val} token={google_val}"
     )
     scrubbed = paced.redact_secrets(raw)
 
     assert query_val not in scrubbed
     assert api_val not in scrubbed
+    assert bare_api_val not in scrubbed
     assert bearer_val not in scrubbed
     assert google_val not in scrubbed
-    assert "?key=[REDACTED]&foo=bar" in scrubbed
+    assert "?key=[REDACTED]&sort_key=created_at" in scrubbed
     assert "?api_key=[REDACTED]" in scrubbed
+    assert "api_key=[REDACTED];" in scrubbed
     assert "Authorization: Bearer [REDACTED]" in scrubbed
     assert "token=[REDACTED]" in scrubbed
+
+    start_scrubbed = paced.redact_secrets(f"api_key={bare_api_val}")
+    assert start_scrubbed == "api_key=[REDACTED]"
 
 
 def test_parse_retry_delay_seconds() -> None:
@@ -577,3 +584,116 @@ def test_run_baseline_post_run_sanitizes_and_exits_2_when_all_failed(
     meta = json.loads((out_dir / f"{save_to}_meta.json").read_text(encoding="utf-8"))
     assert meta["pace_rpm"] == 10
     assert meta["pace_tpm"] == 150000
+
+
+def test_install_litellm_pacer_retries_redacts_and_forces_zero_num_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    paced = _load_script("rd_tau2_paced", "tau2_paced.py")
+    fake_secret = "".join(["wrap", "_", "tok", "_", "77777"])
+    sync_sleeps: list[float] = []
+    async_sleeps: list[float] = []
+    sync_calls: list[dict[str, Any]] = []
+    async_calls: list[dict[str, Any]] = []
+
+    def fake_sync_sleep(seconds: float) -> None:
+        sync_sleeps.append(seconds)
+
+    async def fake_async_sleep(seconds: float) -> None:
+        async_sleeps.append(seconds)
+
+    class _RateLimitError(Exception):
+        pass
+
+    _RateLimitError.__name__ = "RateLimitError"
+
+    def fake_completion(*args: Any, **kwargs: Any) -> Any:
+        sync_calls.append(dict(kwargs))
+        mode = kwargs.get("mode", "retry")
+        if mode == "daily":
+            cause = RuntimeError(f"GET https://example.invalid/x?key={fake_secret}")
+            outer = _RateLimitError(
+                f"429 RequestsPerDay exceeded api_key={fake_secret}"
+            )
+            outer.__cause__ = cause
+            raise outer
+        if len(sync_calls) == 1:
+            raise _RateLimitError(
+                f'429 RESOURCE_EXHAUSTED {{"retryDelay": "5s"}} ?key={fake_secret}'
+            )
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=42))
+
+    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
+        async_calls.append(dict(kwargs))
+        mode = kwargs.get("mode", "retry")
+        if mode == "daily":
+            cause = RuntimeError(f"GET https://example.invalid/y?key={fake_secret}")
+            outer = _RateLimitError(
+                f"429 RequestsPerDay exceeded api_key={fake_secret}"
+            )
+            outer.__cause__ = cause
+            raise outer
+        if len(async_calls) == 1:
+            raise _RateLimitError(
+                f'429 RESOURCE_EXHAUSTED {{"retryDelay": "3s"}} ?key={fake_secret}'
+            )
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=21))
+
+    fake_litellm = ModuleType("litellm")
+    fake_litellm.completion = fake_completion  # type: ignore[attr-defined]
+    fake_litellm.acompletion = fake_acompletion  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    monkeypatch.setattr(paced.time, "sleep", fake_sync_sleep)
+    monkeypatch.setattr(asyncio, "sleep", fake_async_sleep)
+
+    paced.install_litellm_pacer(max_rpm=600, max_tpm=100_000, max_429_retries=3)
+
+    # Sync: 429 retry sleeps retryDelay + 2.0s and forwards num_retries=0
+    resp = fake_litellm.completion(messages=[{"role": "user", "content": "hi"}], num_retries=3)
+    assert resp.usage.prompt_tokens == 42
+    assert len(sync_calls) == 2
+    assert all(call["num_retries"] == 0 for call in sync_calls)
+    assert sync_sleeps == [pytest.approx(7.0)]
+
+    # Sync: daily quota raises immediately after 1 call and redacts outer + __cause__
+    sync_calls.clear()
+    sync_sleeps.clear()
+    with pytest.raises(_RateLimitError) as sync_exc_info:
+        fake_litellm.completion(messages=[{"role": "user", "content": "hi"}], mode="daily")
+    assert len(sync_calls) == 1
+    assert sync_calls[0]["num_retries"] == 0
+    assert sync_sleeps == []
+    assert fake_secret not in str(sync_exc_info.value)
+    assert "api_key=[REDACTED]" in str(sync_exc_info.value)
+    assert sync_exc_info.value.__cause__ is not None
+    assert fake_secret not in str(sync_exc_info.value.__cause__)
+    assert "?key=[REDACTED]" in str(sync_exc_info.value.__cause__)
+
+    # Async: 429 retry awaits asyncio.sleep(retryDelay + 2.0s) and forwards num_retries=0
+    aresp = asyncio.run(
+        fake_litellm.acompletion(messages=[{"role": "user", "content": "hi"}], num_retries=3)
+    )
+    assert aresp.usage.prompt_tokens == 21
+    assert len(async_calls) == 2
+    assert all(call["num_retries"] == 0 for call in async_calls)
+    assert async_sleeps == [pytest.approx(5.0)]
+
+    # Async: daily quota raises immediately after 1 call and redacts outer + __cause__
+    async_calls.clear()
+    async_sleeps.clear()
+    with pytest.raises(_RateLimitError) as async_exc_info:
+        asyncio.run(
+            fake_litellm.acompletion(messages=[{"role": "user", "content": "hi"}], mode="daily")
+        )
+    assert len(async_calls) == 1
+    assert async_calls[0]["num_retries"] == 0
+    assert async_sleeps == []
+    assert fake_secret not in str(async_exc_info.value)
+    assert "api_key=[REDACTED]" in str(async_exc_info.value)
+    assert async_exc_info.value.__cause__ is not None
+    assert fake_secret not in str(async_exc_info.value.__cause__)
+    assert "?key=[REDACTED]" in str(async_exc_info.value.__cause__)
