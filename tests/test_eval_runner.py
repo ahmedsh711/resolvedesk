@@ -816,3 +816,69 @@ def test_install_litellm_pacer_retries_transient_network_errors(
     assert async_sleeps == [pytest.approx(5.0), pytest.approx(10.0), pytest.approx(20.0)]
     assert fake_secret not in str(exc_info.value)
     assert "?key=[REDACTED]" in str(exc_info.value)
+
+
+def test_run_baseline_exits_2_on_infrastructure_error_termination_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_baseline = _load_script("rd_run_baseline", "run_baseline.py")
+    split = _load_split()
+    data_dir = tmp_path / "tau2_data"
+    out_dir = tmp_path / "raw"
+    save_to = "baseline_bm25_42_infra_err"
+    results_dir = data_dir / "simulations" / save_to
+    results_dir.mkdir(parents=True)
+    results_file = results_dir / "results.json"
+    results_file.write_text(
+        json.dumps(
+            {
+                "simulations": [
+                    {
+                        "task_id": split["dev"][0],
+                        "termination_reason": "infrastructure_error",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert run_baseline._count_clean_simulations(results_file) == (0, 1)
+
+    def fake_run(
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        check: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        class _Proc:
+            returncode = 0
+            stdout = ""
+
+        return _Proc()
+
+    monkeypatch.setattr(run_baseline.subprocess, "run", fake_run)
+    monkeypatch.setattr(run_baseline, "_get_git_commit", lambda: "abc123def456")
+    monkeypatch.delenv("TAU2_DATA_DIR", raising=False)
+
+    exit_code = run_baseline.main(
+        [
+            "--agent-llm",
+            "test-agent-model",
+            "--user-llm",
+            "test-user-model",
+            "--num-tasks",
+            "1",
+            "--save-to",
+            save_to,
+            "--output-dir",
+            str(out_dir),
+            "--data-dir",
+            str(data_dir),
+            "--split-path",
+            str(SPLIT_PATH),
+        ]
+    )
+
+    assert exit_code == 2
