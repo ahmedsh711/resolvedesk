@@ -3,6 +3,7 @@
 import os
 from logging.config import fileConfig
 
+import resolvedesk_bank.policy_models  # noqa: F401
 from alembic import context
 from resolvedesk_bank.models import Base
 from sqlalchemy import create_engine, pool
