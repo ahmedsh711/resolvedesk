@@ -14,6 +14,7 @@ from resolvedesk_core.decisions import (
     parse_decision_json,
     parse_understand_json,
 )
+from resolvedesk_core.graph import AgentCore, ResolveDeskAgentCore
 from resolvedesk_core.ports import (
     ModelMessage,
     ModelPort,
@@ -24,6 +25,13 @@ from resolvedesk_core.ports import (
     PolicyRetriever,
     TextEmbedder,
     ToolSpec,
+)
+from resolvedesk_core.prompts import (
+    PROMPT_VERSION,
+    build_decide_messages,
+    build_understand_messages,
+    format_tools_block,
+    load_prompt_template,
 )
 from resolvedesk_core.state import (
     CaseLimits,
@@ -37,6 +45,8 @@ from resolvedesk_core.state import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "PROMPT_VERSION",
+    "AgentCore",
     "CaseLimits",
     "CaseState",
     "ChecklistItem",
@@ -53,6 +63,7 @@ __all__ = [
     "PolicyPassage",
     "PolicyRetriever",
     "ReplyDecision",
+    "ResolveDeskAgentCore",
     "TextEmbedder",
     "ToolObservation",
     "ToolRequestDecision",
@@ -61,7 +72,11 @@ __all__ = [
     "UnderstandOutput",
     "UserMessageEvent",
     "__version__",
+    "build_decide_messages",
+    "build_understand_messages",
     "compute_checklist_fingerprint",
+    "format_tools_block",
+    "load_prompt_template",
     "new_case_state",
     "parse_decision_json",
     "parse_understand_json",
