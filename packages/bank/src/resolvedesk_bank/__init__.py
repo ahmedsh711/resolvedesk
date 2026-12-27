@@ -19,6 +19,13 @@ from resolvedesk_bank.models import (
     Transaction,
     utcnow,
 )
+from resolvedesk_bank.policy_models import PolicyChunk, PolicyDocument
+from resolvedesk_bank.policy_search import (
+    PostgresPolicyRetriever,
+    SearchMode,
+    build_tsquery_expression,
+    format_vector_literal,
+)
 from resolvedesk_bank.schemas import (
     AccountSummary,
     CardActionResult,
@@ -61,15 +68,21 @@ __all__ = [
     "InsufficientFundsError",
     "InvalidStateError",
     "NotFoundError",
+    "PolicyChunk",
+    "PolicyDocument",
+    "PostgresPolicyRetriever",
     "RefundResult",
+    "SearchMode",
     "Transaction",
     "TransactionSummary",
     "TransferResult",
     "ValidationError",
     "__version__",
+    "build_tsquery_expression",
     "create_bank_engine",
     "create_session_factory",
     "file_dispute",
+    "format_vector_literal",
     "freeze_card",
     "get_cards",
     "get_customer_accounts",
