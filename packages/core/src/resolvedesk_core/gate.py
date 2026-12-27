@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeGuard
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from resolvedesk_core.decisions import ChecklistItem, NonBlankStr
 
@@ -140,7 +140,7 @@ class TransactionMeta(BaseModel):
 
     status: str
     direction: str
-    amount_minor: int
+    amount_minor: StrictInt
 
 
 class ActionProposal(BaseModel):
@@ -461,7 +461,8 @@ def check_once_only(
         proposal.tool_name,
         proposal.arguments,
     )
-    if not proposal.idempotency_key.strip():
+    idempotency_key = proposal.idempotency_key.strip()
+    if not idempotency_key:
         return CheckResult(
             check_name="once_only",
             verdict="block",
@@ -469,7 +470,7 @@ def check_once_only(
             detail="Write action requires a non-empty idempotency_key.",
         )
 
-    existing_hash = context.executed_idempotency_keys.get(proposal.idempotency_key)
+    existing_hash = context.executed_idempotency_keys.get(idempotency_key)
     if existing_hash is not None:
         if existing_hash != action_hash:
             return CheckResult(

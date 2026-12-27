@@ -561,6 +561,26 @@ def test_check_once_only_all_branches() -> None:
     )
     assert (res.verdict, res.reason_code) == ("block", "idempotency_key_conflict")
 
+    # Whitespace-padded key conflict and replay match stripped executed key
+    padded = _make_proposal(
+        "issue_fee_refund",
+        {"account_id": "acc-1", "amount_minor": 500},
+        idempotency_key="  idem-1  ",
+    )
+    res = check_once_only(
+        padded,
+        _make_context(executed_idempotency_keys={"idem-1": "other-hash"}),
+        policy,
+    )
+    assert (res.verdict, res.reason_code) == ("block", "idempotency_key_conflict")
+
+    res = check_once_only(
+        padded,
+        _make_context(executed_idempotency_keys={"idem-1": action_hash}),
+        policy,
+    )
+    assert (res.verdict, res.reason_code) == ("block", "duplicate_action_already_executed")
+
     # Key replay (same hash)
     res = check_once_only(
         proposal,
@@ -816,7 +836,7 @@ def test_build_handover_packet_with_and_without_gate_decision() -> None:
             ChecklistItem(id="1", description="Refund overdraft fee", status="open"),
             ChecklistItem(id="2", description="Check balance", status="done"),
         ],
-        evidence_ids=["doc-1:0", "doc-1:0", "  ", "doc-2:0"],
+        evidence_ids=["doc-1:0", " doc-1:0 ", "  ", "doc-2:0"],
         steps_used=3,
     )
     proposal = _make_proposal(
@@ -873,6 +893,25 @@ def test_build_handover_packet_with_and_without_gate_decision() -> None:
     )
     assert allowed_packet.blocked_tool is None
     assert allowed_packet.failed_checks == []
+
+    # Fallback to all checklist descriptions when none are open
+    closed_state = CaseState(
+        case_id="case-closed",
+        checklist=[
+            ChecklistItem(id="1", description="Verify identity", status="done"),
+            ChecklistItem(id="2", description="Dispute charge", status="blocked"),
+        ],
+    )
+    closed_packet = build_handover_packet(
+        closed_state,
+        customer_id="cust-1",
+        reason_code="policy_block",
+    )
+    assert closed_packet.request_summary == "Verify identity; Dispute charge"
+
+    # Blank customer_id is rejected by NonBlankStr
+    with pytest.raises(ValidationError):
+        build_handover_packet(empty_state, customer_id="   ", reason_code="manual_review")
 
 
 @given(

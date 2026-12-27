@@ -2,6 +2,7 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from resolvedesk_core.decisions import NonBlankStr
 from resolvedesk_core.gate import ActionProposal, GateDecision
 from resolvedesk_core.state import CaseState
 
@@ -12,7 +13,7 @@ class HandoverPacket(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     case_id: str
-    customer_id: str
+    customer_id: NonBlankStr
     reason_code: str
     request_summary: str
     evidence_ids: list[str]
@@ -52,9 +53,10 @@ def build_handover_packet(
     if proposal is not None:
         sources.extend(proposal.evidence_ids)
     for evidence_id in sources:
-        if evidence_id.strip() and evidence_id not in seen_evidence:
-            seen_evidence.add(evidence_id)
-            evidence_ids.append(evidence_id)
+        cleaned = evidence_id.strip()
+        if cleaned and cleaned not in seen_evidence:
+            seen_evidence.add(cleaned)
+            evidence_ids.append(cleaned)
 
     failed_checks: list[str] = []
     if gate_decision is not None:
