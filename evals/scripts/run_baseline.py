@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -96,8 +97,8 @@ def build_tau2_command(
         raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency}")
     if communicate_scorer not in {"substring", "semantic"}:
         raise ValueError(f"Unsupported communicate_scorer: {communicate_scorer}")
-    if not save_to or "/" in save_to or "\\" in save_to or ".." in save_to:
-        raise ValueError("save_to must be a simple run name without path separators")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", save_to) or ".." in save_to:
+        raise ValueError("save_to must match [A-Za-z0-9][A-Za-z0-9._-]* without '..'")
 
     command = [
         "tau2",
@@ -277,6 +278,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     meta_path = args.output_dir / f"{save_to}_meta.json"
+    if meta_path.resolve().parent != args.output_dir.resolve():
+        print("Error: metadata path escapes output directory", file=sys.stderr)
+        return 1
     meta_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
     env = dict(os.environ)

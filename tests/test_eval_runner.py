@@ -35,14 +35,17 @@ def test_run_baseline_blocks_val_and_test_ids() -> None:
     val_id = str(split["val"][0])
     test_id = str(split["test"][0])
 
-    with pytest.raises(ValueError, match="val/test"):
+    with pytest.raises(ValueError, match="val/test") as val_exc:
         run_baseline.select_dev_task_ids(split, task_ids=[val_id])
+    assert val_id not in str(val_exc.value)
 
-    with pytest.raises(ValueError, match="val/test"):
+    with pytest.raises(ValueError, match="val/test") as test_exc:
         run_baseline.select_dev_task_ids(split, task_ids=[test_id])
+    assert test_id not in str(test_exc.value)
 
-    with pytest.raises(ValueError, match="val/test"):
+    with pytest.raises(ValueError, match="val/test") as mixed_exc:
         run_baseline.select_dev_task_ids(split, task_ids=[split["dev"][0], val_id])
+    assert val_id not in str(mixed_exc.value)
 
     with pytest.raises(ValueError, match="not in dev"):
         run_baseline.select_dev_task_ids(split, task_ids=["nonexistent_task_id_999"])
@@ -174,26 +177,46 @@ def test_run_baseline_dry_run_command_and_metadata(
     assert meta["dry_run"] is True
 
 
+def test_save_to_rejects_traversal_and_flags() -> None:
+    run_baseline = _load_script("rd_run_baseline", "run_baseline.py")
+    split = _load_split()
+    selected = run_baseline.select_dev_task_ids(split, num_tasks=1)
+
+    for bad_name in ("../x", "a/b", "a\\b", "D:evil", "foo:bar", "-flag", ""):
+        with pytest.raises(ValueError, match="save_to"):
+            run_baseline.build_tau2_command(
+                task_ids=selected,
+                agent_llm="test-agent-model",
+                user_llm="test-user-model",
+                save_to=bad_name,
+                dry_run=True,
+            )
+
+
 def test_summarize_blocks_val_and_test_ids() -> None:
     summarizer = _load_script("rd_summarize_failures", "summarize_failures.py")
     split = _load_split()
+    val_id = str(split["val"][0])
+    test_id = str(split["test"][0])
 
     val_results = {
         "simulations": [
             {"task_id": split["dev"][0], "reward_info": {"reward": 1.0}},
-            {"task_id": split["val"][0], "reward_info": {"reward": 0.0}},
+            {"task_id": val_id, "reward_info": {"reward": 0.0}},
         ]
     }
-    with pytest.raises(ValueError, match="val/test"):
+    with pytest.raises(ValueError, match="val/test") as val_exc:
         summarizer.summarize_results(val_results, split)
+    assert val_id not in str(val_exc.value)
 
     test_results = {
         "simulations": [
-            {"task_id": split["test"][0], "reward_info": {"reward": 1.0}},
+            {"task_id": test_id, "reward_info": {"reward": 1.0}},
         ]
     }
-    with pytest.raises(ValueError, match="val/test"):
+    with pytest.raises(ValueError, match="val/test") as test_exc:
         summarizer.summarize_results(test_results, split)
+    assert test_id not in str(test_exc.value)
 
     unknown_results = {
         "simulations": [
