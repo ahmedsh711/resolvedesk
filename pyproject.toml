@@ -1,0 +1,49 @@
+[project]
+name = "resolvedesk-workspace"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "resolvedesk-core",
+    "resolvedesk-bank",
+    "resolvedesk-api",
+    "ruff",
+    "mypy",
+    "pytest",
+    "import-linter",
+    "pre-commit",
+    "pyyaml",
+    "types-PyYAML",
+]
+
+[tool.uv]
+package = false
+exclude-newer = "2026-12-20T00:00:00Z"
+
+[tool.uv.workspace]
+members = ["packages/core", "packages/bank", "apps/api"]
+
+[tool.uv.sources]
+resolvedesk-core = { workspace = true }
+resolvedesk-bank = { workspace = true }
+resolvedesk-api = { workspace = true }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = ["packages/core/src", "packages/bank/src", "apps/api/src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
