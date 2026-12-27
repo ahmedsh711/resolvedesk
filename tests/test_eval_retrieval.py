@@ -1,0 +1,363 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "evals" / "scripts"
+SPLIT_PATH = REPO_ROOT / "evals" / "splits" / "banking_knowledge_v1.json"
+
+
+def _load_eval_retrieval() -> ModuleType:
+    name = "rd_eval_retrieval"
+    path = SCRIPTS_DIR / "eval_retrieval.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_synthetic_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    split_path = tmp_path / "split.json"
+    split_data = {
+        "domain": "banking_knowledge",
+        "seed": 42,
+        "dev": ["dev_task_01", "dev_task_02", "dev_task_03"],
+        "val": ["val_task_secret_99"],
+        "test": ["test_task_secret_88"],
+    }
+    split_path.write_text(json.dumps(split_data), encoding="utf-8")
+
+    tasks_path = tmp_path / "tasks.json"
+    tasks_data = [
+        {
+            "id": "val_task_secret_99",
+            "user_scenario": {"instructions": "DO NOT READ VAL"},
+            "required_documents": ["doc_val"],
+        },
+        {
+            "id": "test_task_secret_88",
+            "user_scenario": {"instructions": "DO NOT READ TEST"},
+            "required_documents": ["doc_test"],
+        },
+        {
+            "id": "dev_task_01",
+            "user_scenario": {"instructions": "  What is the   wire transfer   fee?  "},
+            "description": {"purpose": "Fallback purpose one"},
+            "required_documents": ["doc_wire", "doc_fees", "doc_wire"],
+        },
+        {
+            "id": "dev_task_02",
+            "user_scenario": {"instructions": ""},
+            "description": {"purpose": "  Lost debit card replacement  "},
+            "required_documents": ["doc_card"],
+        },
+        {
+            "id": "dev_task_03",
+            "user_scenario": {"instructions": {"structured": "not a string"}},
+            "description": {"purpose": "Overdraft protection rules"},
+            "required_documents": ["doc_overdraft"],
+        },
+    ]
+    tasks_path.write_text(json.dumps(tasks_data), encoding="utf-8")
+
+    docs_dir = tmp_path / "documents"
+    docs_dir.mkdir()
+    docs = [
+        {
+            "id": "doc_wire",
+            "title": "Wire Transfer Fees",
+            "content": "Domestic wire transfer fee is 25 dollars and international is 45 dollars.",
+        },
+        {
+            "id": "doc_card",
+            "title": "Debit Card Replacement",
+            "content": "If your debit card is lost or stolen, request a free replacement card.",
+        },
+        {
+            "id": "doc_overdraft",
+            "title": "Overdraft Protection",
+            "content": "Overdraft protection transfers funds from linked savings to checking.",
+        },
+        {
+            "id": "doc_fees",
+            "title": "Account Fee Schedule",
+            "content": "Monthly maintenance fee waived with qualifying direct deposit.",
+        },
+    ]
+    for idx, doc in enumerate(docs):
+        (docs_dir / f"{idx:02d}_{doc['id']}.json").write_text(
+            json.dumps(doc), encoding="utf-8"
+        )
+    return split_path, tasks_path, docs_dir
+
+
+def test_load_dev_split_ids_and_real_split() -> None:
+    mod = _load_eval_retrieval()
+    dev_ids = mod.load_dev_split_ids(SPLIT_PATH)
+    assert isinstance(dev_ids, set)
+    assert len(dev_ids) == 30
+
+
+def test_dev_only_guard_blocks_val_test_without_echoing_ids(tmp_path: Path) -> None:
+    mod = _load_eval_retrieval()
+    split_path, tasks_path, _ = _write_synthetic_fixture(tmp_path)
+
+    for blocked_id in ("val_task_secret_99", "test_task_secret_88", "unknown_task_77"):
+        with pytest.raises(ValueError) as exc_info:
+            mod.load_dev_retrieval_tasks(tasks_path, split_path, task_ids=[blocked_id])
+        assert blocked_id not in str(exc_info.value)
+
+    with pytest.raises(ValueError) as mixed_exc:
+        mod.load_dev_retrieval_tasks(
+            tasks_path, split_path, task_ids=["dev_task_01", "test_task_secret_88"]
+        )
+    assert "test_task_secret_88" not in str(mixed_exc.value)
+
+    with pytest.raises(ValueError):
+        mod.load_dev_retrieval_tasks(tasks_path, split_path, task_ids=[])
+
+    with pytest.raises(ValueError):
+        mod.load_dev_retrieval_tasks(tasks_path, split_path, limit=0)
+
+    tasks = mod.load_dev_retrieval_tasks(tasks_path, split_path)
+    assert [t.task_id for t in tasks] == ["dev_task_01", "dev_task_02", "dev_task_03"]
+    assert tasks[0].query == "What is the wire transfer fee?"
+    assert tasks[0].required_doc_ids == ("doc_wire", "doc_fees")
+    assert tasks[1].query == "Lost debit card replacement"
+    assert tasks[2].query == "Overdraft protection rules"
+
+    limited = mod.load_dev_retrieval_tasks(tasks_path, split_path, limit=2)
+    assert [t.task_id for t in limited] == ["dev_task_01", "dev_task_02"]
+
+    subset = mod.load_dev_retrieval_tasks(
+        tasks_path, split_path, task_ids=["dev_task_03", "dev_task_01"]
+    )
+    assert [t.task_id for t in subset] == ["dev_task_03", "dev_task_01"]
+
+
+def test_load_policy_documents(tmp_path: Path) -> None:
+    mod = _load_eval_retrieval()
+    _, _, docs_dir = _write_synthetic_fixture(tmp_path)
+
+    docs = mod.load_policy_documents(docs_dir)
+    assert [d.doc_id for d in docs] == ["doc_wire", "doc_card", "doc_overdraft", "doc_fees"]
+    assert docs[0].title == "Wire Transfer Fees"
+    assert "25 dollars" in docs[0].content
+
+
+def test_metrics_recall_oracle_mrr_and_percentile() -> None:
+    mod = _load_eval_retrieval()
+
+    # Recall@k with deduplication on both retrieved and required
+    assert mod.recall_at_k(["a", "a", "b", "c"], ["b", "b", "d"], 2) == pytest.approx(0.5)
+    assert mod.recall_at_k(["a", "b"], [], 5) == 0.0
+    assert mod.recall_at_k(["a", "b"], ["a", "b"], 0) == 0.0
+    assert mod.recall_at_k(["x", "y", "a"], ["a", "b"], 2) == pytest.approx(0.0)
+    assert mod.recall_at_k(["x", "y", "a"], ["a", "b"], 3) == pytest.approx(0.5)
+
+    # Oracle Recall@k ceiling
+    twenty_docs = [f"d{i}" for i in range(20)]
+    assert mod.oracle_recall_at_k(twenty_docs, 10) == pytest.approx(0.5)
+    assert mod.oracle_recall_at_k(twenty_docs, 5) == pytest.approx(0.25)
+    assert mod.oracle_recall_at_k(["d1", "d2", "d1"], 5) == pytest.approx(1.0)
+    assert mod.oracle_recall_at_k([], 10) == 0.0
+
+    # Reciprocal rank (1-indexed, deduplicated)
+    assert mod.reciprocal_rank(["x", "x", "a", "b"], ["a", "b"]) == pytest.approx(0.5)
+    assert mod.reciprocal_rank(["a", "b"], ["a"]) == pytest.approx(1.0)
+    assert mod.reciprocal_rank(["x", "y"], ["a"]) == 0.0
+    assert mod.reciprocal_rank(["a"], []) == 0.0
+
+    # Linear-interpolated percentile
+    assert mod.percentile([], 50.0) == 0.0
+    assert mod.percentile([7.0], 95.0) == pytest.approx(7.0)
+    assert mod.percentile([10.0, 20.0, 30.0, 40.0], 50.0) == pytest.approx(25.0)
+    assert mod.percentile([10.0, 20.0, 30.0, 40.0], 95.0) == pytest.approx(38.5)
+    with pytest.raises(ValueError):
+        mod.percentile([1.0, 2.0], 101.0)
+
+
+def test_tokenize_and_bm25_baseline_ranks_matching_doc_first(tmp_path: Path) -> None:
+    mod = _load_eval_retrieval()
+    assert mod.tokenize_text("Wire-Transfer Fee: $25.00!") == [
+        "wire",
+        "transfer",
+        "fee",
+        "25",
+        "00",
+    ]
+
+    _, _, docs_dir = _write_synthetic_fixture(tmp_path)
+    docs = mod.load_policy_documents(docs_dir)
+    retriever = mod.Bm25BaselineRetriever(docs)
+
+    wire_hits = retriever.search("wire transfer fee", top_k=3)
+    assert len(wire_hits) == 3
+    assert wire_hits[0].doc_id == "doc_wire"
+    assert wire_hits[0].score > wire_hits[1].score
+
+    card_hits = retriever.search("lost debit card replacement", top_k=2)
+    assert card_hits[0].doc_id == "doc_card"
+
+    # Deterministic tie-breaking by doc_id when query matches nothing
+    empty_hits = retriever.search("zzzznonexistent", top_k=4)
+    assert [h.doc_id for h in empty_hits] == ["doc_card", "doc_fees", "doc_overdraft", "doc_wire"]
+    assert all(h.score == 0.0 for h in empty_hits)
+
+    # Empty query or empty corpus
+    assert retriever.search("   ", top_k=3) == []
+    assert retriever.search("wire", top_k=0) == []
+    assert mod.Bm25BaselineRetriever([]).search("wire", top_k=5) == []
+
+
+def test_evaluate_retriever_report_and_json_serialization(tmp_path: Path) -> None:
+    mod = _load_eval_retrieval()
+    split_path, tasks_path, docs_dir = _write_synthetic_fixture(tmp_path)
+    tasks = mod.load_dev_retrieval_tasks(tasks_path, split_path)
+    docs = mod.load_policy_documents(docs_dir)
+    retriever = mod.Bm25BaselineRetriever(docs)
+
+    report = mod.evaluate_retriever(
+        tasks,
+        retriever.search,
+        top_k=10,
+        mode="bm25_baseline",
+        model_name="okapi-bm25-pure-python",
+        chunk_strategy="whole_doc",
+        cost_usd=0.0,
+        index_time_s=0.012,
+    )
+    assert report.num_tasks == 3
+    assert report.mode == "bm25_baseline"
+    assert report.model_name == "okapi-bm25-pure-python"
+    assert report.chunk_strategy == "whole_doc"
+    assert report.cost_usd == 0.0
+    assert report.index_time_s == pytest.approx(0.012)
+    assert report.recall_at_5 == pytest.approx(1.0)
+    assert report.recall_at_10 == pytest.approx(1.0)
+    assert report.oracle_recall_at_5 == pytest.approx(1.0)
+    assert report.oracle_recall_at_10 == pytest.approx(1.0)
+    assert report.mrr == pytest.approx(1.0)
+    assert report.p50_ms >= 0.0
+    assert report.p95_ms >= report.p50_ms
+    assert len(report.tasks) == 3
+
+    payload = report.to_dict()
+    serialized = json.loads(json.dumps(payload))
+    for key in (
+        "mode",
+        "model_name",
+        "chunk_strategy",
+        "git_commit",
+        "num_tasks",
+        "recall_at_5",
+        "recall_at_10",
+        "oracle_recall_at_5",
+        "oracle_recall_at_10",
+        "mrr",
+        "p50_ms",
+        "p95_ms",
+        "cost_usd",
+        "index_time_s",
+        "tasks",
+    ):
+        assert key in serialized
+    assert len(serialized["tasks"]) == 3
+
+
+def test_cli_dry_run_and_bm25_baseline_and_unwired_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load_eval_retrieval()
+    split_path, tasks_path, docs_dir = _write_synthetic_fixture(tmp_path)
+
+    # Dry run validates split without running search and prints JSON summary
+    rc = mod.main(
+        [
+            "--mode",
+            "bm25_baseline",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tmp_path / "does_not_need_to_exist.json"),
+            "--documents-dir",
+            str(tmp_path / "missing_docs"),
+            "--limit",
+            "2",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    dry_payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["mode"] == "bm25_baseline"
+    assert dry_payload["num_tasks"] == 2
+    assert dry_payload["cost_usd"] == 0.0
+
+    # Dry run blocks val/test IDs without echoing them
+    rc_blocked = mod.main(
+        [
+            "--mode",
+            "bm25_baseline",
+            "--split-path",
+            str(split_path),
+            "--task-ids",
+            "val_task_secret_99",
+            "--dry-run",
+        ]
+    )
+    assert rc_blocked != 0
+    err_text = capsys.readouterr().err
+    assert "val_task_secret_99" not in err_text
+
+    # Full bm25_baseline run writes output JSON
+    out_json = tmp_path / "results" / "bm25.json"
+    rc_run = mod.main(
+        [
+            "--mode",
+            "bm25_baseline",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tasks_path),
+            "--documents-dir",
+            str(docs_dir),
+            "--top-k",
+            "10",
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc_run == 0
+    assert out_json.is_file()
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["mode"] == "bm25_baseline"
+    assert report["num_tasks"] == 3
+    assert report["recall_at_10"] == pytest.approx(1.0)
+    assert report["mrr"] == pytest.approx(1.0)
+    capsys.readouterr()
+
+    # Unwired Postgres modes exit non-zero cleanly
+    rc_unwired = mod.main(
+        [
+            "--mode",
+            "hybrid_rrf",
+            "--split-path",
+            str(split_path),
+            "--tasks-path",
+            str(tasks_path),
+            "--documents-dir",
+            str(docs_dir),
+        ]
+    )
+    assert rc_unwired != 0
+    assert "hybrid_rrf" in capsys.readouterr().err
