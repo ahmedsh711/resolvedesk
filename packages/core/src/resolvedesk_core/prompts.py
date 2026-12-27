@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from resolvedesk_core.decisions import Event
+from resolvedesk_core.decisions import Event, UserMessageEvent
 from resolvedesk_core.ports import ModelMessage, ToolSpec
 from resolvedesk_core.state import CaseLimits, CaseState
 
@@ -16,6 +16,7 @@ DEFAULT_MAX_TOOL_OBSERVATIONS = 10
 DEFAULT_MAX_EVIDENCE_ITEMS = 12
 MAX_OBSERVATION_SUMMARY_CHARS = 600
 MAX_EVIDENCE_EXCERPT_CHARS = 500
+MAX_TURN_TEXT_CHARS = 2000
 
 
 def default_prompts_dir() -> Path:
@@ -91,7 +92,23 @@ def _bounded_recent_turns(
 ) -> list[dict[str, str]]:
     if max_recent_turns <= 0:
         return []
-    return state.recent_turns[-max_recent_turns:]
+    turns = state.recent_turns[-max_recent_turns:]
+    return [
+        {**turn, "text": turn["text"][:MAX_TURN_TEXT_CHARS]} if "text" in turn else dict(turn)
+        for turn in turns
+    ]
+
+
+def _bounded_event(event: Event) -> dict[str, Any]:
+    if isinstance(event, UserMessageEvent):
+        return {"kind": event.kind, "text": event.text[:MAX_TURN_TEXT_CHARS]}
+    return {
+        "kind": event.kind,
+        "call_id": event.call_id,
+        "tool_name": event.tool_name,
+        "summary": event.summary[:MAX_OBSERVATION_SUMMARY_CHARS],
+        "ok": event.ok,
+    }
 
 
 def build_understand_messages(
@@ -112,7 +129,7 @@ def build_understand_messages(
             state, max_tool_observations=max_tool_observations
         ),
         "evidence_ids": list(state.evidence_ids),
-        "event": event.model_dump(),
+        "event": _bounded_event(event),
     }
     return [
         ModelMessage(role="system", content=system_template),

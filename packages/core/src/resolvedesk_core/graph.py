@@ -13,6 +13,7 @@ from resolvedesk_core.decisions import (
     DecisionEnvelope,
     Event,
     HandoverDecision,
+    ReplyDecision,
     ToolRequestDecision,
     UnderstandOutput,
     UserMessageEvent,
@@ -26,6 +27,7 @@ from resolvedesk_core.prompts import (
     DEFAULT_MAX_TOOL_OBSERVATIONS,
     MAX_EVIDENCE_EXCERPT_CHARS,
     MAX_OBSERVATION_SUMMARY_CHARS,
+    MAX_TURN_TEXT_CHARS,
     PROMPT_VERSION,
     build_decide_messages,
     build_understand_messages,
@@ -39,8 +41,14 @@ from resolvedesk_core.state import (
     compute_checklist_fingerprint,
 )
 
-_MAX_TURN_TEXT_CHARS = 2000
 _MAX_RETRY_ERROR_CHARS = 400
+
+
+def _validate_thread_id(thread_id: str) -> None:
+    if not (1 <= len(thread_id) <= 255):
+        raise ValueError(
+            f"thread_id length must be between 1 and 255 characters, got {len(thread_id)}"
+        )
 
 
 @runtime_checkable
@@ -196,7 +204,7 @@ class ResolveDeskAgentCore:
         if isinstance(event, UserMessageEvent):
             turns = [
                 *case_state.recent_turns,
-                {"role": "user", "text": event.text[:_MAX_TURN_TEXT_CHARS]},
+                {"role": "user", "text": event.text[:MAX_TURN_TEXT_CHARS]},
             ]
             bounded_turns = turns[-self._max_recent_turns :] if self._max_recent_turns > 0 else []
             return case_state.model_copy(update={"recent_turns": bounded_turns})
@@ -221,7 +229,7 @@ class ResolveDeskAgentCore:
 
         messages = build_understand_messages(
             self._understand_prompt,
-            updated_state,
+            original_state,
             event,
             max_recent_turns=self._max_recent_turns,
             max_tool_observations=self._max_tool_observations,
@@ -429,8 +437,16 @@ class ResolveDeskAgentCore:
         elapsed = case_state.elapsed_seconds + max(
             0.0, self._clock() - state["step_started_at"]
         )
+        recent_turns = case_state.recent_turns
+        if isinstance(decision, ReplyDecision):
+            turns = [
+                *recent_turns,
+                {"role": "assistant", "text": decision.message[:MAX_TURN_TEXT_CHARS]},
+            ]
+            recent_turns = turns[-self._max_recent_turns :] if self._max_recent_turns > 0 else []
         next_state = case_state.model_copy(
             update={
+                "recent_turns": recent_turns,
                 "steps_used": case_state.steps_used + 1,
                 "tokens_used": tokens_used,
                 "elapsed_seconds": elapsed,
@@ -467,10 +483,7 @@ class ResolveDeskAgentCore:
 
     def step(self, state: CaseState, event: Event) -> tuple[Decision, CaseState]:
         """Run one understand -> optional search -> decide cycle for an event."""
-        if not (1 <= len(state.thread_id) <= 255):
-            raise ValueError(
-                f"thread_id length must be between 1 and 255 characters, got {len(state.thread_id)}"
-            )
+        _validate_thread_id(state.thread_id)
 
         initial: _GraphState = {
             "case_state": state,
@@ -493,6 +506,7 @@ class ResolveDeskAgentCore:
 
     def get_saved_state(self, thread_id: str) -> CaseState | None:
         """Read the latest checkpointed CaseState for thread_id, if available."""
+        _validate_thread_id(thread_id)
         if self._checkpointer is None:
             return None
         snapshot = self._graph.get_state({"configurable": {"thread_id": thread_id}})

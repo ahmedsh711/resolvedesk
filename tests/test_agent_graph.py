@@ -241,6 +241,10 @@ def test_tool_request_and_result_skips_redundant_search_when_checklist_unchanged
     assert s2.steps_used == 2
     assert len(s2.tool_observations) == 1
     assert s2.tool_observations[0].summary == "balance=42.00"
+    # Turn 2 understand saw ToolResultEvent once (in "event"), not duplicated in tool_observations.
+    turn2_understand_payload = json.loads(model.calls[2][0][1].content)
+    assert turn2_understand_payload["tool_observations"] == []
+    assert turn2_understand_payload["event"]["summary"] == "balance=42.00"
 
 
 def test_checklist_change_triggers_new_search_and_deduplicates_evidence() -> None:
@@ -545,7 +549,78 @@ def test_in_memory_checkpointer_round_trip() -> None:
     assert core_no_ckpt.get_saved_state("thread-ckpt") is None
 
 
-def test_step_rejects_invalid_thread_id_length() -> None:
+def test_new_event_not_duplicated_and_reply_appended_to_recent_turns() -> None:
+    confirm_prompt = "Confirm freezing card ending in 4242? " + ("x" * 2100)
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp({"kind": "reply", "message": confirm_prompt}),
+            _resp(
+                {
+                    "checklist": [],
+                    "known_facts": {},
+                    "confirmations": {"freeze_card_4242": True},
+                    "search_query": "",
+                }
+            ),
+            _resp({"kind": "reply", "message": "Card 4242 is frozen."}),
+        ]
+    )
+    core = ResolveDeskAgentCore(model)
+    state = new_case_state()
+
+    d1, s1 = core.step(state, UserMessageEvent(text="Please freeze my card"))
+    assert isinstance(d1, ReplyDecision)
+    turn1_understand_payload = json.loads(model.calls[0][0][1].content)
+    assert turn1_understand_payload["recent_turns"] == []
+    assert turn1_understand_payload["event"]["text"] == "Please freeze my card"
+
+    assert len(s1.recent_turns) == 2
+    assert s1.recent_turns[0] == {"role": "user", "text": "Please freeze my card"}
+    assert s1.recent_turns[1]["role"] == "assistant"
+    assert len(s1.recent_turns[1]["text"]) == 2000
+
+    _, s2 = core.step(s1, UserMessageEvent(text="Yes"))
+    turn2_understand_payload = json.loads(model.calls[2][0][1].content)
+    assert turn2_understand_payload["event"]["text"] == "Yes"
+    assert len(turn2_understand_payload["recent_turns"]) == 2
+    assert turn2_understand_payload["recent_turns"][1]["role"] == "assistant"
+    assert turn2_understand_payload["recent_turns"][1]["text"].startswith(
+        "Confirm freezing card ending in 4242?"
+    )
+    assert s2.confirmations == {"freeze_card_4242": True}
+    assert s2.recent_turns[-1] == {"role": "assistant", "text": "Card 4242 is frozen."}
+
+
+def test_understand_retries_once_and_clamps_negative_tokens() -> None:
+    model = FakeModel(
+        [
+            _resp("not valid json", prompt_tokens=-5, completion_tokens=-10),
+            _resp(
+                {
+                    "checklist": [],
+                    "known_facts": {"k": "v"},
+                    "confirmations": {},
+                    "search_query": "",
+                },
+                prompt_tokens=12,
+                completion_tokens=-3,
+            ),
+            _resp({"kind": "reply", "message": "OK"}, prompt_tokens=5, completion_tokens=7),
+        ]
+    )
+    core = ResolveDeskAgentCore(model)
+
+    decision, updated = core.step(new_case_state(), UserMessageEvent(text="Hi"))
+    assert isinstance(decision, ReplyDecision)
+    assert updated.known_facts == {"k": "v"}
+    assert updated.steps_used == 1
+    assert updated.tokens_used == 24
+    assert len(model.calls) == 3
+    assert "Invalid JSON output:" in model.calls[1][0][-1].content
+
+
+def test_step_and_get_saved_state_reject_invalid_thread_id_length() -> None:
     core = ResolveDeskAgentCore(FakeModel([]))
     empty_thread = CaseState.model_construct(thread_id="")
     long_thread = CaseState.model_construct(thread_id="a" * 256)
@@ -554,3 +629,7 @@ def test_step_rejects_invalid_thread_id_length() -> None:
         core.step(empty_thread, UserMessageEvent(text="Hi"))
     with pytest.raises(ValueError, match="thread_id"):
         core.step(long_thread, UserMessageEvent(text="Hi"))
+    with pytest.raises(ValueError, match="thread_id"):
+        core.get_saved_state("")
+    with pytest.raises(ValueError, match="thread_id"):
+        core.get_saved_state("a" * 256)

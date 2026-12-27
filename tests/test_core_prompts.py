@@ -242,3 +242,35 @@ def test_decide_messages_keep_static_system_prefix_and_bound_context() -> None:
 
     payload_2 = json.loads(msgs_2[1].content)
     assert payload_2["budget"] == {"remaining_steps": 7, "remaining_tokens": 2500}
+
+
+def test_understand_messages_clip_oversized_events_and_recent_turns() -> None:
+    tpl = load_prompt_template(f"understand_{PROMPT_VERSION}")
+    state = new_case_state(case_id="case-clip", thread_id="thread-clip").model_copy(
+        update={
+            "recent_turns": [
+                {"role": "user", "text": "u" * 2500},
+                {"role": "assistant", "text": "a" * 2600},
+            ]
+        }
+    )
+
+    user_msgs = build_understand_messages(tpl, state, UserMessageEvent(text="m" * 2800))
+    user_payload = json.loads(user_msgs[1].content)
+    assert len(user_payload["event"]["text"]) == 2000
+    assert len(user_payload["recent_turns"][0]["text"]) == 2000
+    assert len(user_payload["recent_turns"][1]["text"]) == 2000
+
+    tool_msgs = build_understand_messages(
+        tpl,
+        state,
+        ToolResultEvent(call_id="c-1", tool_name="get_balance", summary="r" * 900, ok=True),
+    )
+    tool_payload = json.loads(tool_msgs[1].content)
+    assert len(tool_payload["event"]["summary"]) == 600
+    assert len(tool_payload["recent_turns"][0]["text"]) == 2000
+
+    decide_msgs = build_decide_messages(load_prompt_template(f"agent_{PROMPT_VERSION}"), [], state)
+    decide_payload = json.loads(decide_msgs[1].content)
+    assert len(decide_payload["recent_turns"][0]["text"]) == 2000
+    assert len(decide_payload["recent_turns"][1]["text"]) == 2000
