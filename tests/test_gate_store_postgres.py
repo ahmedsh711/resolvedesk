@@ -850,6 +850,100 @@ def test_needs_human_creates_handover_without_bank_mutation(pg_engine: Engine) -
 
 
 @pytest.mark.postgres
+def test_blocked_then_confirmed_then_executed_then_replay_reports_duplicate(
+    pg_engine: Engine,
+) -> None:
+    factory = create_session_factory(pg_engine)
+    state = _make_state(
+        case_id="case_retry_flow",
+        description="Please refund the overdraft fee",
+    )
+    args = {"account_id": "acc_alice_chk", "amount_minor": 1_500, "reason": "One-time waiver"}
+    proposal = ActionProposal(
+        tool_name="issue_fee_refund",
+        arguments=args,
+        evidence_ids=["pol_ev_1"],
+        idempotency_key="idem_retry_flow",
+    )
+
+    with factory() as session:
+        # Step 1: blocked for missing confirmation (claims idem_retry_flow in proposed_actions)
+        blocked = execute_gated_write(
+            session,
+            case_id="case_retry_flow",
+            authenticated_customer_id="cust_alice",
+            state=state,
+            proposal=proposal,
+            now=_BASE_TIME,
+        )
+        assert blocked.executed is False
+        assert blocked.gate_decision.verdict == "block"
+        assert blocked.gate_decision.reason_code == "confirmation_missing"
+
+        # Step 2: customer confirms the exact action
+        conf = create_confirmation(
+            session,
+            case_id="case_retry_flow",
+            customer_id="cust_alice",
+            tool="issue_fee_refund",
+            arguments=args,
+            shown_text="Refund $15.00 fee?",
+            now=_BASE_TIME + timedelta(seconds=1),
+        )
+        answer_confirmation(
+            session,
+            confirmation_id=conf.id,
+            customer_id="cust_alice",
+            answer="accepted",
+            now=_BASE_TIME + timedelta(seconds=2),
+        )
+
+        # Step 3: executes (stored with ::dup::<8hex> audit key)
+        executed = execute_gated_write(
+            session,
+            case_id="case_retry_flow",
+            authenticated_customer_id="cust_alice",
+            state=state,
+            proposal=proposal,
+            confirmation_id=conf.id,
+            now=_BASE_TIME + timedelta(seconds=3),
+        )
+        assert executed.executed is True
+        assert executed.gate_decision.verdict == "allow"
+
+        # Step 4: exact replay reports duplicate_action_already_executed (not key conflict)
+        replay = execute_gated_write(
+            session,
+            case_id="case_retry_flow",
+            authenticated_customer_id="cust_alice",
+            state=state,
+            proposal=proposal,
+            confirmation_id=conf.id,
+            now=_BASE_TIME + timedelta(seconds=4),
+        )
+        assert replay.executed is False
+        assert replay.gate_decision.verdict == "block"
+        assert replay.gate_decision.reason_code == "duplicate_action_already_executed"
+
+    with factory() as session:
+        acc = session.get(Account, "acc_alice_chk")
+        assert acc is not None
+        assert acc.balance_minor == 101_500
+
+        audits = list_audit_records(session, case_id="case_retry_flow")
+        assert len(audits) == 3
+        assert [row.execution_status for row in audits] == [
+            "not_executed",
+            "executed",
+            "not_executed",
+        ]
+        assert audits[0].idempotency_key == "idem_retry_flow"
+        assert audits[1].idempotency_key.startswith("idem_retry_flow::dup::")
+        assert audits[2].idempotency_key.startswith("idem_retry_flow::dup::")
+        assert audits[2].reason_code == "duplicate_action_already_executed"
+
+
+@pytest.mark.postgres
 def test_readonly_rejection_and_bank_error_records_failed_status(pg_engine: Engine) -> None:
     factory = create_session_factory(pg_engine)
     state = _make_state(
@@ -863,6 +957,21 @@ def test_readonly_rejection_and_bank_error_records_failed_status(pg_engine: Engi
     }
 
     with factory() as session:
+        with pytest.raises(ValidationError, match="state.case_id"):
+            execute_gated_write(
+                session,
+                case_id="case_mismatch",
+                authenticated_customer_id="cust_alice",
+                state=state,
+                proposal=ActionProposal(
+                    tool_name="transfer_between_own_accounts",
+                    arguments=transfer_args,
+                    evidence_ids=["pol_ev_1"],
+                    idempotency_key="idem_case_mismatch",
+                ),
+                now=_BASE_TIME,
+            )
+
         with pytest.raises(ValidationError, match="write tools"):
             execute_gated_write(
                 session,

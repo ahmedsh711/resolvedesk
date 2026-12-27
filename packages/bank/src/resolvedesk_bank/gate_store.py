@@ -1,5 +1,6 @@
 """Persistence layer for confirmations, action gate audits, handovers, and gated writes."""
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import uuid4
@@ -39,6 +40,7 @@ ConfirmationAnswer = Literal["accepted", "refused"]
 _MIN_TTL_SECONDS = 1
 _MAX_TTL_SECONDS = 900
 _MAX_IDEMPOTENCY_KEY_LEN = 128
+_DUP_SUFFIX_RE = re.compile(r"::dup::[0-9a-f]{8}$")
 
 
 class GatedExecutionOutcome(BaseModel):
@@ -397,7 +399,7 @@ def build_gate_context(
         )
     ).all()
     executed_idempotency_keys: dict[str, str] = {
-        key: action_hash for key, action_hash in executed_rows
+        _DUP_SUFFIX_RE.sub("", key): action_hash for key, action_hash in executed_rows
     }
     for service_key in session.scalars(select(IdempotencyRecord.idempotency_key)).all():
         executed_idempotency_keys.setdefault(service_key, "")
@@ -450,6 +452,8 @@ def execute_gated_write(
 ) -> GatedExecutionOutcome:
     """Evaluate a proposed write against the gate, execute if allowed, and always audit."""
     case_id = _validate_non_empty(case_id, "case_id", max_length=128)
+    if case_id != state.case_id:
+        raise ValidationError("case_id must match state.case_id")
     authenticated_customer_id = _validate_non_empty(
         authenticated_customer_id, "authenticated_customer_id", max_length=64
     )
