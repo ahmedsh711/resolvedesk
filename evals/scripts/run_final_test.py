@@ -48,7 +48,40 @@ DEFAULT_SPLIT_PATH = EVALS_DIR / "splits" / "banking_knowledge_v1.json"
 DEFAULT_DATA_DIR = EVALS_DIR / ".vendor" / "tau2-bench" / "data"
 
 _RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_INFRA_TERMINATION_REASONS = frozenset({"infra_error", "infrastructure_error"})
+_BATCH_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_VALID_ARMS = ("both", "baseline", "resolvedesk")
+_INFRA_TERMINATION_REASONS = frozenset({"error", "infra_error", "infrastructure_error"})
+
+
+def _is_infra_or_error(sim: Mapping[str, Any]) -> bool:
+    """Return True when a simulation represents an execution or infra error."""
+    term_raw = sim.get("termination_reason")
+    term = str(term_raw) if term_raw not in (None, "") else "unknown"
+    return bool(sim.get("error")) or term in _INFRA_TERMINATION_REASONS
+
+
+def _select_batch_slice(
+    test_ids: Sequence[str],
+    *,
+    start_index: int = 0,
+    batch_size: int | None = None,
+) -> tuple[list[str], str, bool]:
+    """Slice test IDs by opaque index bounds and return (selected, suffix, is_slice)."""
+    total = len(test_ids)
+    if total == 0:
+        raise ValueError("test split must not be empty")
+    if start_index < 0 or start_index >= total:
+        raise ValueError(f"start_index must be in [0, {total - 1}], got {start_index}")
+    if batch_size is not None and batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    is_slice = start_index > 0 or batch_size is not None
+    if batch_size is None:
+        selected = list(test_ids[start_index:])
+    else:
+        selected = list(test_ids[start_index : start_index + batch_size])
+    suffix = f"_b{start_index}_{len(selected)}" if is_slice else ""
+    return (selected, suffix, is_slice)
 
 
 def _load_script_module(module_name: str, filename: str) -> ModuleType:
@@ -456,9 +489,7 @@ def summarize_run(
         term = str(term_raw) if term_raw not in (None, "") else "unknown"
         termination_counts[term] += 1
 
-        has_error = bool(sim.get("error"))
-        is_infra = term in _INFRA_TERMINATION_REASONS
-        if has_error or is_infra:
+        if _is_infra_or_error(sim):
             infra_error_count += 1
             continue
 
@@ -753,6 +784,14 @@ def _paired_common_count(
     return len(set(base_map.keys()) & set(final_map.keys()))
 
 
+def _extract_merge_stat(summary: Mapping[str, Any], field: str) -> int:
+    stats = summary.get("merge_stats")
+    if not isinstance(stats, Mapping):
+        return 0
+    val = _as_int(stats.get(field))
+    return val if val is not None else 0
+
+
 def render_final_report(
     *,
     release_tag: str,
@@ -885,40 +924,61 @@ def render_final_report(
             f"| Infra errors | {baseline_summary.get('infra_error_count', 0)} | "
             f"{final_summary.get('infra_error_count', 0)} |"
         ),
-        f"| Pass^1 | {_fmt_pass1(baseline_summary)} | {_fmt_pass1(final_summary)} |",
-        f"| Pass^k | {_fmt_passk(baseline_summary)} | {_fmt_passk(final_summary)} |",
-        f"| DB match | {base_db} | {final_db} |",
-        f"| Action checks (all) | {base_actions} | {final_actions} |",
-        f"| Action checks (write-only) | {base_writes} | {final_writes} |",
-        (
-            f"| Unmatched actions | "
-            f"{base_unmatched if base_unmatched is not None else 'not measured'} | "
-            f"{final_unmatched if final_unmatched is not None else 'not measured'} |"
-        ),
-        f"| Handover rate | {base_handover} | {final_handover} |",
-        (
-            f"| Latency p50 | {_fmt_latency(baseline_summary.get('latency_p50_s'))} | "
-            f"{_fmt_latency(final_summary.get('latency_p50_s'))} |"
-        ),
-        (
-            f"| Latency p95 | {_fmt_latency(baseline_summary.get('latency_p95_s'))} | "
-            f"{_fmt_latency(final_summary.get('latency_p95_s'))} |"
-        ),
-        f"| Tokens | {base_tokens} | {final_tokens} |",
-        f"| Estimated cost | {_fmt_cost(baseline_summary)} | {_fmt_cost(final_summary)} |",
-        "",
-        "## Paired Bootstrap Delta (Final minus Baseline)",
-        "",
-        "| Metric | Delta and 95% CI |",
-        "|---|---|",
-        f"| Pass^1 | {_fmt_bootstrap(paired_pass1_ci, pass1_n)} |",
-        f"| Action check rate | {_fmt_bootstrap(paired_action_ci, action_n)} |",
-        "",
-        "## Termination Reasons",
-        "",
-        "| Reason | Baseline | ResolveDesk |",
-        "|---|---|---|",
     ]
+
+    base_sources = _extract_merge_stat(baseline_summary, "source_files")
+    final_sources = _extract_merge_stat(final_summary, "source_files")
+    if base_sources > 1 or final_sources > 1:
+        lines.append(f"| Source result files | {base_sources} | {final_sources} |")
+
+    base_superseded = _extract_merge_stat(baseline_summary, "superseded_infra_errors")
+    final_superseded = _extract_merge_stat(final_summary, "superseded_infra_errors")
+    if base_superseded > 0 or final_superseded > 0:
+        lines.append(
+            f"| Superseded infra errors (retries) | {base_superseded} | {final_superseded} |"
+        )
+
+    lines.extend(
+        [
+            f"| Pass^1 | {_fmt_pass1(baseline_summary)} | {_fmt_pass1(final_summary)} |",
+            f"| Pass^k | {_fmt_passk(baseline_summary)} | {_fmt_passk(final_summary)} |",
+            f"| DB match | {base_db} | {final_db} |",
+            f"| Action checks (all) | {base_actions} | {final_actions} |",
+            f"| Action checks (write-only) | {base_writes} | {final_writes} |",
+            (
+                f"| Unmatched actions | "
+                f"{base_unmatched if base_unmatched is not None else 'not measured'} | "
+                f"{final_unmatched if final_unmatched is not None else 'not measured'} |"
+            ),
+            f"| Handover rate | {base_handover} | {final_handover} |",
+            (
+                f"| Latency p50 | {_fmt_latency(baseline_summary.get('latency_p50_s'))} | "
+                f"{_fmt_latency(final_summary.get('latency_p50_s'))} |"
+            ),
+            (
+                f"| Latency p95 | {_fmt_latency(baseline_summary.get('latency_p95_s'))} | "
+                f"{_fmt_latency(final_summary.get('latency_p95_s'))} |"
+            ),
+            f"| Tokens | {base_tokens} | {final_tokens} |",
+            f"| Estimated cost | {_fmt_cost(baseline_summary)} | {_fmt_cost(final_summary)} |",
+        ]
+    )
+    lines.extend(
+        [
+            "",
+            "## Paired Bootstrap Delta (Final minus Baseline)",
+            "",
+            "| Metric | Delta and 95% CI |",
+            "|---|---|",
+            f"| Pass^1 | {_fmt_bootstrap(paired_pass1_ci, pass1_n)} |",
+            f"| Action check rate | {_fmt_bootstrap(paired_action_ci, action_n)} |",
+            "",
+            "## Termination Reasons",
+            "",
+            "| Reason | Baseline | ResolveDesk |",
+            "|---|---|---|",
+        ]
+    )
 
     if all_reasons:
         for reason in all_reasons:
@@ -954,10 +1014,12 @@ def build_final_test_commands(
     communicate_scorer: str = DEFAULT_COMMUNICATE_SCORER,
     pace_rpm: int = DEFAULT_PACE_RPM,
     dry_run: bool = False,
+    arm: str = "both",
+    batch_suffix: str = "",
     executable_baseline: list[str] | None = None,
     executable_resolvedesk: list[str] | None = None,
 ) -> dict[str, list[str]]:
-    """Build paired tau2 commands for baseline llm_agent and ResolveDesk on test tasks."""
+    """Build tau2 commands for baseline llm_agent and/or ResolveDesk on test tasks."""
     tag = _validate_release_tag(release_tag)
     if not test_task_ids:
         raise ValueError("test_task_ids must not be empty")
@@ -969,6 +1031,12 @@ def build_final_test_commands(
         raise ValueError(f"pace_rpm must be >= 0, got {pace_rpm}")
     if communicate_scorer not in {"substring", "semantic"}:
         raise ValueError(f"Unsupported communicate_scorer: {communicate_scorer}")
+    if arm not in _VALID_ARMS:
+        raise ValueError(f"Unsupported arm: {arm}")
+    if batch_suffix and (".." in batch_suffix or not _BATCH_SUFFIX_RE.fullmatch(batch_suffix)):
+        raise ValueError(
+            "batch_suffix must match ^[A-Za-z0-9._-]+$ and must not contain '..'"
+        )
 
     if executable_baseline is not None:
         base_prefix = list(executable_baseline)
@@ -1013,9 +1081,19 @@ def build_final_test_commands(
             cmd.append("--dry-run")
         return cmd
 
+    all_specs = (
+        ("baseline", base_prefix, "llm_agent", f"final_baseline_{tag}_s{seed}{batch_suffix}"),
+        (
+            "resolvedesk",
+            rd_prefix,
+            "resolvedesk",
+            f"final_resolvedesk_{tag}_s{seed}{batch_suffix}",
+        ),
+    )
     return {
-        "baseline": _assemble(base_prefix, "llm_agent", f"final_baseline_{tag}_s{seed}"),
-        "resolvedesk": _assemble(rd_prefix, "resolvedesk", f"final_resolvedesk_{tag}_s{seed}"),
+        label: _assemble(prefix, agent, save_to)
+        for label, prefix, agent, save_to in all_specs
+        if arm == "both" or arm == label
     }
 
 
@@ -1118,6 +1196,71 @@ def _load_results_json(path: Path) -> dict[str, Any]:
     return raw
 
 
+def merge_results_files(
+    paths: Sequence[Path],
+    allowed_ids: set[str],
+) -> dict[str, Any]:
+    """Merge one or more tau2 results JSON files with strict duplicate-clean rejection."""
+    if not paths:
+        raise ValueError("At least one results file is required")
+
+    merged: dict[tuple[str, int], tuple[dict[str, Any], bool]] = {}
+    superseded_infra_errors = 0
+
+    for path in paths:
+        data = _load_results_json(path)
+        raw_sims = data.get("simulations")
+        if not isinstance(raw_sims, list):
+            raise ValueError(f"Expected 'simulations' to be a list in results file: {path}")
+
+        for index, item in enumerate(raw_sims):
+            if not isinstance(item, dict):
+                raise ValueError(f"Simulation at index {index} in {path} must be a JSON object")
+            raw_tid = item.get("task_id")
+            if raw_tid is None or isinstance(raw_tid, bool) or not str(raw_tid).strip():
+                raise ValueError(f"Simulation at index {index} in {path} is missing 'task_id'")
+            tid = str(raw_tid)
+            if tid not in allowed_ids:
+                raise ValueError(
+                    "Refusing to merge results containing a task ID outside the allowed set"
+                )
+            raw_trial = item.get("trial")
+            trial = (
+                raw_trial
+                if isinstance(raw_trial, int) and not isinstance(raw_trial, bool)
+                else 0
+            )
+            key = (tid, trial)
+            is_err = _is_infra_or_error(item)
+
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = (item, is_err)
+                continue
+
+            _, prev_is_err = existing
+            if not prev_is_err and not is_err:
+                raise ValueError(
+                    "Duplicate clean evaluation found for the same task and trial"
+                )
+            if prev_is_err and not is_err:
+                merged[key] = (item, False)
+                superseded_infra_errors += 1
+            elif prev_is_err and is_err:
+                merged[key] = (item, True)
+                superseded_infra_errors += 1
+            else:
+                superseded_infra_errors += 1
+
+    return {
+        "simulations": [sim for sim, _ in merged.values()],
+        "merge_stats": {
+            "source_files": len(paths),
+            "superseded_infra_errors": superseded_infra_errors,
+        },
+    }
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     env_data_dir = os.getenv("TAU2_DATA_DIR")
     default_data_dir = Path(env_data_dir) if env_data_dir else DEFAULT_DATA_DIR
@@ -1172,8 +1315,26 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional JSON list of allowed task IDs for --report-only synthetic runs.",
     )
-    parser.add_argument("--baseline-results", type=Path, default=None)
-    parser.add_argument("--final-results", type=Path, default=None)
+    parser.add_argument(
+        "--arm",
+        choices=_VALID_ARMS,
+        default="both",
+        help="Which evaluation arm(s) to prepare or run.",
+    )
+    parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="Zero-based start index into the held-out split for batched runs.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Maximum number of tasks to include starting from --start-index.",
+    )
+    parser.add_argument("--baseline-results", type=Path, nargs="+", default=None)
+    parser.add_argument("--final-results", type=Path, nargs="+", default=None)
     parser.add_argument("--data-dir", type=Path, default=default_data_dir)
     parser.add_argument("--output", type=Path, default=None, help="Output Markdown report path.")
     return parser.parse_args(argv)
@@ -1181,8 +1342,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _write_report_from_files(
     *,
-    baseline_path: Path,
-    final_path: Path,
+    baseline_paths: Sequence[Path],
+    final_paths: Sequence[Path],
     allowed_ids: set[str],
     release_tag: str,
     git_commit: str,
@@ -1193,11 +1354,13 @@ def _write_report_from_files(
     billed_cost_usd: float,
     output_path: Path,
 ) -> None:
-    base_results = _load_results_json(baseline_path)
-    final_results = _load_results_json(final_path)
+    base_results = merge_results_files(baseline_paths, allowed_ids)
+    final_results = merge_results_files(final_paths, allowed_ids)
 
     baseline_summary = summarize_run(base_results, allowed_ids)
     final_summary = summarize_run(final_results, allowed_ids)
+    baseline_summary["merge_stats"] = base_results["merge_stats"]
+    final_summary["merge_stats"] = final_results["merge_stats"]
 
     paired_pass1_ci = _compute_paired_ci(
         baseline_summary["task_pass1"],
@@ -1240,10 +1403,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             split = load_and_validate_split(args.split_path)
             test_ids = [str(tid) for tid in split["test"]]
+            selected_ids, batch_suffix, _ = _select_batch_slice(
+                test_ids,
+                start_index=args.start_index,
+                batch_size=args.batch_size,
+            )
             agent_llm = args.agent_llm or args.model or "unspecified-model"
             user_llm = args.user_llm or agent_llm
             commands = build_final_test_commands(
-                test_task_ids=test_ids,
+                test_task_ids=selected_ids,
                 release_tag=args.release_tag,
                 agent_llm=agent_llm,
                 user_llm=user_llm,
@@ -1253,21 +1421,27 @@ def main(argv: list[str] | None = None) -> int:
                 communicate_scorer=args.communicate_scorer,
                 pace_rpm=args.pace_rpm,
                 dry_run=True,
+                arm=args.arm,
+                batch_suffix=batch_suffix,
             )
-            print(f"Dry run OK: release_tag={args.release_tag} task_count={len(test_ids)}")
+            print(
+                f"Dry run OK: release_tag={args.release_tag} total_tasks={len(test_ids)} "
+                f"start_index={args.start_index} batch_count={len(selected_ids)} "
+                f"task_count={len(selected_ids)} arm={args.arm}"
+            )
             for label, cmd in commands.items():
                 save_to = cmd[cmd.index("--save-to") + 1]
                 print(
                     f"  {label}: agent={cmd[cmd.index('--agent') + 1]} "
                     f"retrieval={args.retrieval_config} seed={args.seed} "
                     f"scorer={args.communicate_scorer} save_to={save_to} "
-                    f"task_count={len(test_ids)}"
+                    f"batch_count={len(selected_ids)} task_count={len(selected_ids)}"
                 )
             return 0
 
         if args.report_only:
             _validate_release_tag(args.release_tag)
-            if args.baseline_results is None or args.final_results is None:
+            if not args.baseline_results or not args.final_results:
                 raise ValueError(
                     "--report-only requires both --baseline-results and --final-results"
                 )
@@ -1281,8 +1455,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             git_commit = args.git_commit or "unknown"
             _write_report_from_files(
-                baseline_path=args.baseline_results,
-                final_path=args.final_results,
+                baseline_paths=args.baseline_results,
+                final_paths=args.final_results,
                 allowed_ids=allowed_ids,
                 release_tag=args.release_tag,
                 git_commit=git_commit,
@@ -1307,8 +1481,6 @@ def main(argv: list[str] | None = None) -> int:
         if not agent_llm or not agent_llm.strip():
             raise ValueError("--execute requires --model or --agent-llm")
         user_llm = args.user_llm or agent_llm
-        if args.output is None:
-            raise ValueError("--execute requires --output")
         if args.pace_rpm < 0:
             raise ValueError(f"pace_rpm must be >= 0, got {args.pace_rpm}")
         if args.pace_tpm <= 0:
@@ -1316,8 +1488,16 @@ def main(argv: list[str] | None = None) -> int:
 
         split = load_and_validate_split(args.split_path)
         test_ids = [str(tid) for tid in split["test"]]
+        selected_ids, batch_suffix, is_slice = _select_batch_slice(
+            test_ids,
+            start_index=args.start_index,
+            batch_size=args.batch_size,
+        )
+        if args.arm == "both" and not is_slice and args.output is None:
+            raise ValueError("--execute requires --output for full-split runs with --arm both")
+
         commands = build_final_test_commands(
-            test_task_ids=test_ids,
+            test_task_ids=selected_ids,
             release_tag=args.release_tag,
             agent_llm=agent_llm,
             user_llm=user_llm,
@@ -1327,6 +1507,8 @@ def main(argv: list[str] | None = None) -> int:
             communicate_scorer=args.communicate_scorer,
             pace_rpm=args.pace_rpm,
             dry_run=False,
+            arm=args.arm,
+            batch_suffix=batch_suffix,
         )
 
         env = dict(os.environ)
@@ -1341,8 +1523,9 @@ def main(argv: list[str] | None = None) -> int:
         log_dir = data_dir_env / "simulations"
         log_dir.mkdir(parents=True, exist_ok=True)
         result_paths: dict[str, Path] = {}
+        selected_arms = ("baseline", "resolvedesk") if args.arm == "both" else (args.arm,)
 
-        for label in ("baseline", "resolvedesk"):
+        for label in selected_arms:
             cmd = commands[label]
             save_to = cmd[cmd.index("--save-to") + 1]
             if cmd[0] == "tau2":
@@ -1367,7 +1550,10 @@ def main(argv: list[str] | None = None) -> int:
                 results_path = _locate_results_file(data_dir_env, args.data_dir, save_to)
                 _sanitize_file(log_path, tau2_paced)
                 _sanitize_file(results_path, tau2_paced)
-            print(f"arm={label} exit_code={proc.returncode} log_path={log_path}")
+            print(
+                f"arm={label} start_index={args.start_index} batch_count={len(selected_ids)} "
+                f"exit_code={proc.returncode} log_path={log_path} results_path={results_path}"
+            )
             if proc.returncode != 0:
                 print(
                     f"Error: {label} run exited with code {proc.returncode} (log: {log_path})",
@@ -1376,21 +1562,22 @@ def main(argv: list[str] | None = None) -> int:
                 return proc.returncode
             result_paths[label] = results_path
 
-        git_commit = args.git_commit or _get_git_commit()
-        _write_report_from_files(
-            baseline_path=result_paths["baseline"],
-            final_path=result_paths["resolvedesk"],
-            allowed_ids=set(test_ids),
-            release_tag=args.release_tag,
-            git_commit=git_commit,
-            model=args.model or agent_llm,
-            prompt_version=args.prompt_version,
-            seed=args.seed,
-            n_resamples=args.n_resamples,
-            billed_cost_usd=args.billed_cost_usd,
-            output_path=args.output,
-        )
-        print(f"Wrote final evaluation report to {args.output}")
+        if args.output is not None and args.arm == "both":
+            git_commit = args.git_commit or _get_git_commit()
+            _write_report_from_files(
+                baseline_paths=[result_paths["baseline"]],
+                final_paths=[result_paths["resolvedesk"]],
+                allowed_ids=set(selected_ids),
+                release_tag=args.release_tag,
+                git_commit=git_commit,
+                model=args.model or agent_llm,
+                prompt_version=args.prompt_version,
+                seed=args.seed,
+                n_resamples=args.n_resamples,
+                billed_cost_usd=args.billed_cost_usd,
+                output_path=args.output,
+            )
+            print(f"Wrote final evaluation report to {args.output}")
         return 0
     except (OSError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
