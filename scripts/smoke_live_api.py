@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -91,17 +92,38 @@ def _check_ready(client: httpx.Client, base_url: str) -> None:
         raise SmokeCheckError(f"GET /ready returned unexpected body: {payload!r}")
 
 
-def _check_sse_turn(client: httpx.Client, base_url: str) -> tuple[str, ...]:
-    token_resp = client.post(
-        f"{base_url}/v1/dev/token",
-        json={"role": "customer", "customer_id": _SMOKE_CUSTOMER_ID},
-    )
-    if token_resp.status_code != 200:
-        raise SmokeCheckError(f"POST /v1/dev/token returned status {token_resp.status_code}")
-    token_payload = token_resp.json()
-    access_token = token_payload.get("access_token")
-    if not isinstance(access_token, str) or not access_token.strip():
-        raise SmokeCheckError("POST /v1/dev/token did not return an access token")
+def _resolve_bearer_token(bearer_token: str | None) -> str | None:
+    if bearer_token is None:
+        return None
+    cleaned = bearer_token.strip()
+    return cleaned or None
+
+
+def _scrub_token(message: str, token: str | None) -> str:
+    if not token:
+        return message
+    return message.replace(token, "[REDACTED]")
+
+
+def _check_sse_turn(
+    client: httpx.Client,
+    base_url: str,
+    *,
+    bearer_token: str | None = None,
+) -> tuple[str, ...]:
+    access_token = _resolve_bearer_token(bearer_token)
+    if access_token is None:
+        token_resp = client.post(
+            f"{base_url}/v1/dev/token",
+            json={"role": "customer", "customer_id": _SMOKE_CUSTOMER_ID},
+        )
+        if token_resp.status_code != 200:
+            raise SmokeCheckError(f"POST /v1/dev/token returned status {token_resp.status_code}")
+        token_payload = token_resp.json()
+        raw_token = token_payload.get("access_token")
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            raise SmokeCheckError("POST /v1/dev/token did not return an access token")
+        access_token = raw_token.strip()
 
     auth_headers = {"Authorization": f"Bearer {access_token}"}
 
@@ -153,12 +175,14 @@ def run_smoke_checks(
     timeout: float = 15.0,
     check_ready: bool = True,
     check_sse: bool = False,
+    bearer_token: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> SmokeResult:
     """Execute live API smoke checks and return a non-secret result."""
     normalized_url = _validate_base_url(base_url)
     if timeout <= 0:
         raise SmokeCheckError("timeout must be positive")
+    resolved_token = _resolve_bearer_token(bearer_token)
 
     try:
         with httpx.Client(timeout=timeout, transport=transport) as client:
@@ -167,11 +191,18 @@ def run_smoke_checks(
                 _check_ready(client, normalized_url)
             sse_events: tuple[str, ...] = ()
             if check_sse:
-                sse_events = _check_sse_turn(client, normalized_url)
+                sse_events = _check_sse_turn(
+                    client,
+                    normalized_url,
+                    bearer_token=resolved_token,
+                )
+    except SmokeCheckError as exc:
+        raise SmokeCheckError(_scrub_token(str(exc), resolved_token)) from None
     except httpx.HTTPError as exc:
         raise SmokeCheckError(f"HTTP error during smoke check: {type(exc).__name__}") from None
     except ValueError as exc:
-        raise SmokeCheckError(f"Invalid JSON response during smoke check: {exc}") from None
+        sanitized = _scrub_token(str(exc), resolved_token)
+        raise SmokeCheckError(f"Invalid JSON response during smoke check: {sanitized}") from None
 
     return SmokeResult(
         base_url=normalized_url,
@@ -189,7 +220,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base-url", required=True, help="API base URL (e.g. http://127.0.0.1:8080)")
     parser.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout in seconds")
-    parser.add_argument("--check-sse", action="store_true", help="Verify dev token + SSE turn")
+    parser.add_argument(
+        "--check-sse",
+        action="store_true",
+        help="Verify an SSE turn (uses RESOLVEDESK_SMOKE_TOKEN if set, else POST /v1/dev/token)",
+    )
+    parser.add_argument(
+        "--bearer-token",
+        default=None,
+        help=(
+            "Optional bearer token for --check-sse. Prefer setting the "
+            "RESOLVEDESK_SMOKE_TOKEN environment variable so tokens stay out of "
+            "shell history and process arguments."
+        ),
+    )
     ready_group = parser.add_mutually_exclusive_group()
     ready_group.add_argument(
         "--check-ready",
@@ -210,16 +254,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None, *, transport: httpx.BaseTransport | None = None) -> int:
     """CLI entrypoint returning 0 on success and 1 on failure."""
     args = build_parser().parse_args(argv)
+    bearer_token = _resolve_bearer_token(args.bearer_token)
+    if args.check_sse and bearer_token is None:
+        bearer_token = _resolve_bearer_token(os.environ.get("RESOLVEDESK_SMOKE_TOKEN"))
     try:
         result = run_smoke_checks(
             args.base_url,
             timeout=args.timeout,
             check_ready=args.check_ready,
             check_sse=args.check_sse,
+            bearer_token=bearer_token,
             transport=transport,
         )
     except SmokeCheckError as exc:
-        print(f"SMOKE FAIL: {exc}", file=sys.stderr)
+        print(f"SMOKE FAIL: {_scrub_token(str(exc), bearer_token)}", file=sys.stderr)
         return 1
 
     parts = [f"health=ok (trace_id={result.trace_id})"]

@@ -48,4 +48,9 @@ variable "ecr_repository_name" {
   description = "Shared immutable ECR repository name for API container images."
   type        = string
   default     = "resolvedesk-api"
+
+  validation {
+    condition     = startswith(var.ecr_repository_name, "resolvedesk-")
+    error_message = "ecr_repository_name must start with resolvedesk-."
+  }
 }

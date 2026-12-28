@@ -226,10 +226,19 @@ Notes on optional variables:
    ```powershell
    uv run python scripts/smoke_live_api.py --base-url "$DevApiUrl"
    ```
-   This verifies `GET /health` and `GET /ready`. For local or `RESOLVEDESK_LOCAL_AUTH=1` instances only, append `--check-sse` to also request `POST /v1/dev/token` and check the `delta`, `confirmation_required`, and `done` SSE events (deployed Lambda sets `RESOLVEDESK_LOCAL_AUTH=0`, so `/v1/dev/token` returns `404`):
+   This verifies `GET /health` and `GET /ready`. Deployed Lambda sets `RESOLVEDESK_LOCAL_AUTH=0`, so `POST /v1/dev/token` returns `404`. To run `--check-sse` against deployed Lambda, pass a short-lived Cognito bearer token through `RESOLVEDESK_SMOKE_TOKEN` (not on the command line, so it stays out of shell history and process arguments), then remove the environment variable right away:
+   ```powershell
+   $env:RESOLVEDESK_SMOKE_TOKEN = Read-Host "Paste short-lived Cognito bearer token"
+   uv run python scripts/smoke_live_api.py --base-url "$DevApiUrl" --check-sse
+   Remove-Item Env:RESOLVEDESK_SMOKE_TOKEN -ErrorAction SilentlyContinue
+   ```
+   For local or `RESOLVEDESK_LOCAL_AUTH=1` instances, omit `RESOLVEDESK_SMOKE_TOKEN` so `--check-sse` requests `POST /v1/dev/token` and checks the `delta`, `confirmation_required`, and `done` SSE events:
    ```powershell
    uv run python scripts/smoke_live_api.py --base-url "http://127.0.0.1:8080" --check-sse
    ```
+   Notes on components that still need follow-up configuration before live user traffic:
+   - `infra/modules/login` provisions a Cognito User Pool and public OAuth `code`-flow app client (`generate_secret = false`, `openid`/`email`/`profile` scopes) for Cognito Hosted UI PKCE sign-in. Configure a Cognito domain and test user before signing in through the browser.
+   - `infra/modules/ingestion` wires S3 upload notifications into SQS and maps the queue to the ingestion Lambda function, defaulting to the API container image. Supply a dedicated SQS policy ingestion Lambda handler before uploading policy documents to S3 for automatic indexing.
 6. Confirm SNS and AWS Budget alert emails:
    - Open the inbox for `ALERT_EMAIL` and click **Confirm subscription** on the SNS confirmation email(s) from `resolvedesk-dev-alerts` (and `resolvedesk-prod-alerts` if deployed).
    - Confirm in AWS Budgets (or with `aws budgets describe-budgets --account-id <account-id>`) that all three monthly budgets (`$5`, `$20`, `$40`) exist with `include_credit = false` in `us-east-1`, and that the `$40` budget also alerts at `80%` forecasted spend.

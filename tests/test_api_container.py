@@ -219,3 +219,142 @@ def test_smoke_fails_when_sse_missing_required_event(
     assert "confirmation_required" in captured.err
     assert sentinel not in captured.err
     assert sentinel not in captured.out
+
+
+def test_smoke_uses_explicit_bearer_token_when_dev_token_returns_404(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke = _load_smoke_module()
+    sentinel = "explicit-smoke-token-secret"
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, headers={"X-Trace-Id": "tr-3"})
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready", "database": "ok"})
+        if request.url.path == "/v1/dev/token":
+            return httpx.Response(404)
+        if request.url.path == "/v1/conversations":
+            assert request.headers.get("Authorization") == f"Bearer {sentinel}"
+            assert request.headers.get("Idempotency-Key")
+            return httpx.Response(201, json={"id": "conv_2"})
+        if request.url.path == "/v1/conversations/conv_2/messages":
+            assert request.headers.get("Authorization") == f"Bearer {sentinel}"
+            assert request.headers.get("Idempotency-Key")
+            body = (
+                'event: delta\ndata: {"text":"Checking"}\n\n'
+                'event: confirmation_required\ndata: {"confirmation_id":"conf_2"}\n\n'
+                'event: done\ndata: {"status":"ok"}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+                text=body,
+            )
+        return httpx.Response(404)
+
+    result = smoke.run_smoke_checks(
+        "http://example.test",
+        check_sse=True,
+        bearer_token=sentinel,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result.checked_sse is True
+    assert result.sse_events == ("delta", "confirmation_required", "done")
+    assert "/v1/dev/token" not in seen_paths
+    assert sentinel not in repr(result)
+
+    exit_code = smoke.main(
+        ["--base-url", "http://example.test", "--check-sse", "--bearer-token", sentinel],
+        transport=httpx.MockTransport(handler),
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0, captured.err
+    assert "SMOKE OK:" in captured.out
+    assert sentinel not in captured.out
+    assert sentinel not in captured.err
+
+
+def test_smoke_uses_env_bearer_token_and_never_leaks_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke = _load_smoke_module()
+    sentinel = "env-smoke-token-secret"
+    seen_paths: list[str] = []
+
+    def success_handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, headers={"X-Trace-Id": "tr-4"})
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready", "database": "ok"})
+        if request.url.path == "/v1/dev/token":
+            return httpx.Response(404)
+        if request.url.path == "/v1/conversations":
+            assert request.headers.get("Authorization") == f"Bearer {sentinel}"
+            return httpx.Response(201, json={"id": "conv_3"})
+        if request.url.path == "/v1/conversations/conv_3/messages":
+            assert request.headers.get("Authorization") == f"Bearer {sentinel}"
+            body = (
+                'event: delta\ndata: {"text":"Checking"}\n\n'
+                'event: confirmation_required\ndata: {"confirmation_id":"conf_3"}\n\n'
+                'event: done\ndata: {"status":"ok"}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+                text=body,
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setenv("RESOLVEDESK_SMOKE_TOKEN", sentinel)
+    exit_code = smoke.main(
+        ["--base-url", "http://example.test", "--check-sse"],
+        transport=httpx.MockTransport(success_handler),
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0, captured.err
+    assert "/v1/dev/token" not in seen_paths
+    assert sentinel not in captured.out
+    assert sentinel not in captured.err
+
+    def failure_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, headers={"X-Trace-Id": "tr-5"})
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready", "database": "ok"})
+        if request.url.path == "/v1/conversations":
+            return httpx.Response(200, content=b"not-json:" + sentinel.encode("ascii"))
+        return httpx.Response(404)
+
+    fail_exit = smoke.main(
+        ["--base-url", "http://example.test", "--check-sse"],
+        transport=httpx.MockTransport(failure_handler),
+    )
+    fail_captured = capsys.readouterr()
+    assert fail_exit == 1
+    assert "SMOKE FAIL:" in fail_captured.err
+    assert sentinel not in fail_captured.out
+    assert sentinel not in fail_captured.err
+
+    def status_failure_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, headers={"X-Trace-Id": "tr-6"})
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready", "database": "ok"})
+        if request.url.path == "/v1/conversations":
+            return httpx.Response(401, text=f"unauthorized {sentinel}")
+        return httpx.Response(404)
+
+    auth_fail_exit = smoke.main(
+        ["--base-url", "http://example.test", "--check-sse"],
+        transport=httpx.MockTransport(status_failure_handler),
+    )
+    auth_fail_captured = capsys.readouterr()
+    assert auth_fail_exit == 1
+    assert "returned status 401" in auth_fail_captured.err
+    assert sentinel not in auth_fail_captured.out
+    assert sentinel not in auth_fail_captured.err
