@@ -43,7 +43,7 @@ Prefer pinning the previous immutable ECR digest (`sha256:...`) through Terrafor
 
 ### Standard Rollback (Terraform)
 
-1. Find the previous known good `image_uri` (`<account>.dkr.ecr.<region>.amazonaws.com/<repo>@sha256:<64-hex>`) from the prior green `Deploy` workflow run output (`build.outputs.image_uri`), or list recent images in ECR:
+1. Find the previous known good `api_image_uri` (`<account>.dkr.ecr.<region>.amazonaws.com/<repo>@sha256:<64-hex>`) from the prior green `Deploy` workflow run output (`build.outputs.image_uri`), or list recent images in ECR:
 
    ```bash
    aws ecr describe-images \
@@ -66,7 +66,7 @@ Prefer pinning the previous immutable ECR digest (`sha256:...`) through Terrafor
 
    ```bash
    terraform -chdir="infra/envs/${ENV_NAME}" apply \
-     -var="image_uri=${PREVIOUS_IMAGE_URI}"
+     -var="api_image_uri=${PREVIOUS_IMAGE_URI}"
    ```
 
 4. Check that the Lambda function is active on the expected digest:
@@ -91,7 +91,7 @@ aws lambda wait function-updated \
   --function-name "${LAMBDA_FUNCTION_NAME}"
 ```
 
-As soon as service is stable, run the standard `terraform apply -var="image_uri=${PREVIOUS_IMAGE_URI}"` command above so Terraform state matches the live function before the next CI deploy.
+As soon as service is stable, run the standard `terraform apply -var="api_image_uri=${PREVIOUS_IMAGE_URI}"` command above so Terraform state matches the live function before the next CI deploy.
 
 ## Option B: Static Website Rollback
 
@@ -121,9 +121,11 @@ As soon as service is stable, run the standard `terraform apply -var="image_uri=
 
    ```bash
    aws s3 sync ../resolvedesk-rollback/apps/web/out "s3://${SITE_BUCKET}" --delete
-   aws cloudfront create-invalidation \
+   INVALIDATION_ID="$(aws cloudfront create-invalidation \
      --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
-     --paths "/*"
+     --paths "/*" \
+     --query 'Invalidation.Id' \
+     --output text)"
    ```
 
 4. Wait for the invalidation to complete and remove the temporary worktree:
@@ -137,7 +139,12 @@ As soon as service is stable, run the standard `terraform apply -var="image_uri=
 
 ### Restore From S3 Versioning
 
-If bucket versioning is enabled and the bad deploy only uploaded new objects, restore prior object versions for `s3://${SITE_BUCKET}` and then run the same `aws cloudfront create-invalidation --paths "/*"` command. Confirm the restored site points at the right `API_BASE_URL`.
+If bucket versioning is enabled on `s3://${SITE_BUCKET}`, roll back by handling each object category:
+
+1. Copy prior object versions back to the current key for files overwritten by the bad deploy.
+2. Remove delete markers for files deleted by the bad deploy.
+3. Delete newly added files that only existed in the bad deploy.
+4. Run `aws cloudfront create-invalidation --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" --paths "/*"` and confirm the restored site points at the right `API_BASE_URL`.
 
 ## Option C: Database Migration Rollback Safety Rules
 

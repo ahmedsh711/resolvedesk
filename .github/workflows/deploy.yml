@@ -65,6 +65,12 @@ jobs:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
           PLAN_IMAGE_URI: ${{ vars.PLAN_IMAGE_URI }}
+          DEV_SITE_BUCKET_NAME: ${{ vars.DEV_SITE_BUCKET_NAME }}
+          DEV_POLICY_BUCKET_NAME: ${{ vars.DEV_POLICY_BUCKET_NAME }}
+          DEV_INGESTION_IMAGE_URI: ${{ vars.DEV_INGESTION_IMAGE_URI }}
+          PROD_SITE_BUCKET_NAME: ${{ vars.PROD_SITE_BUCKET_NAME }}
+          PROD_POLICY_BUCKET_NAME: ${{ vars.PROD_POLICY_BUCKET_NAME }}
+          PROD_INGESTION_IMAGE_URI: ${{ vars.PROD_INGESTION_IMAGE_URI }}
         run: |
           set -euo pipefail
           if [ -z "${TF_STATE_BUCKET}" ]; then
@@ -72,11 +78,35 @@ jobs:
             exit 1
           fi
           if [ -n "${PLAN_IMAGE_URI}" ]; then
-            export TF_VAR_image_uri="${PLAN_IMAGE_URI}"
+            export TF_VAR_api_image_uri="${PLAN_IMAGE_URI}"
           fi
           for env_name in dev prod; do
             dir="infra/envs/${env_name}"
             echo "=== Planning ${dir} ==="
+            if [ "${env_name}" = "dev" ]; then
+              site_bucket="${DEV_SITE_BUCKET_NAME}"
+              policy_bucket="${DEV_POLICY_BUCKET_NAME}"
+              ingestion_uri="${DEV_INGESTION_IMAGE_URI}"
+            else
+              site_bucket="${PROD_SITE_BUCKET_NAME}"
+              policy_bucket="${PROD_POLICY_BUCKET_NAME}"
+              ingestion_uri="${PROD_INGESTION_IMAGE_URI}"
+            fi
+            if [ -n "${site_bucket}" ]; then
+              export TF_VAR_site_bucket_name="${site_bucket}"
+            else
+              unset TF_VAR_site_bucket_name
+            fi
+            if [ -n "${policy_bucket}" ]; then
+              export TF_VAR_policy_bucket_name="${policy_bucket}"
+            else
+              unset TF_VAR_policy_bucket_name
+            fi
+            if [ -n "${ingestion_uri}" ]; then
+              export TF_VAR_ingestion_image_uri="${ingestion_uri}"
+            else
+              unset TF_VAR_ingestion_image_uri
+            fi
             terraform -chdir="${dir}" init -reconfigure -input=false \
               -backend-config="bucket=${TF_STATE_BUCKET}" \
               -backend-config="key=${env_name}/terraform.tfstate" \
@@ -87,7 +117,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
     permissions:
       contents: read
       id-token: write
@@ -113,6 +143,7 @@ jobs:
         shell: bash
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          # Shared ECR repository for dev and prod; ensure prod Lambda IAM/repo policy allows pull.
           ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
@@ -138,7 +169,7 @@ jobs:
   deploy-dev:
     runs-on: ubuntu-latest
     needs: build
-    if: github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
     permissions:
       contents: read
       id-token: write
@@ -166,12 +197,26 @@ jobs:
           AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
           IMAGE_URI: ${{ needs.build.outputs.image_uri }}
           DEV_API_URL: ${{ vars.DEV_API_URL }}
-          DEV_SITE_BUCKET: ${{ vars.DEV_SITE_BUCKET }}
+          TF_VAR_site_bucket_name: ${{ vars.DEV_SITE_BUCKET_NAME }}
+          TF_VAR_policy_bucket_name: ${{ vars.DEV_POLICY_BUCKET_NAME }}
+          TF_VAR_ingestion_image_uri: ${{ vars.DEV_INGESTION_IMAGE_URI }}
           DEV_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.DEV_CLOUDFRONT_DISTRIBUTION_ID }}
         run: |
           set -euo pipefail
           if [ -z "${TF_STATE_BUCKET}" ]; then
             echo "TF_STATE_BUCKET repository variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${TF_VAR_site_bucket_name}" ]; then
+            echo "DEV_SITE_BUCKET_NAME repository variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${TF_VAR_policy_bucket_name}" ]; then
+            echo "DEV_POLICY_BUCKET_NAME repository variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${TF_VAR_ingestion_image_uri}" ]; then
+            echo "DEV_INGESTION_IMAGE_URI repository variable is required." >&2
             exit 1
           fi
           terraform -chdir=infra/envs/dev init -reconfigure -input=false \
@@ -180,16 +225,13 @@ jobs:
             -backend-config="region=${AWS_REGION}" \
             -backend-config="use_lockfile=true"
           terraform -chdir=infra/envs/dev apply -auto-approve -input=false \
-            -var="image_uri=${IMAGE_URI}"
+            -var="api_image_uri=${IMAGE_URI}"
 
           api_url="${DEV_API_URL}"
           if [ -z "${api_url}" ]; then
             api_url="$(terraform -chdir=infra/envs/dev output -raw api_function_url 2>/dev/null || true)"
           fi
-          site_bucket="${DEV_SITE_BUCKET}"
-          if [ -z "${site_bucket}" ]; then
-            site_bucket="$(terraform -chdir=infra/envs/dev output -raw site_bucket_name 2>/dev/null || true)"
-          fi
+          site_bucket="${TF_VAR_site_bucket_name}"
           cf_dist_id="${DEV_CLOUDFRONT_DISTRIBUTION_ID}"
           if [ -z "${cf_dist_id}" ]; then
             cf_dist_id="$(terraform -chdir=infra/envs/dev output -raw cloudfront_distribution_id 2>/dev/null || true)"
@@ -311,7 +353,7 @@ jobs:
       - build
       - deploy-dev
       - short-eval
-    if: github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
     environment: production
     permissions:
       contents: read
@@ -340,12 +382,26 @@ jobs:
           AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
           IMAGE_URI: ${{ needs.build.outputs.image_uri }}
           PROD_API_URL: ${{ vars.PROD_API_URL }}
-          PROD_SITE_BUCKET: ${{ vars.PROD_SITE_BUCKET }}
+          TF_VAR_site_bucket_name: ${{ vars.PROD_SITE_BUCKET_NAME }}
+          TF_VAR_policy_bucket_name: ${{ vars.PROD_POLICY_BUCKET_NAME }}
+          TF_VAR_ingestion_image_uri: ${{ vars.PROD_INGESTION_IMAGE_URI }}
           PROD_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.PROD_CLOUDFRONT_DISTRIBUTION_ID }}
         run: |
           set -euo pipefail
           if [ -z "${TF_STATE_BUCKET}" ]; then
             echo "TF_STATE_BUCKET repository variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${TF_VAR_site_bucket_name}" ]; then
+            echo "PROD_SITE_BUCKET_NAME repository variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${TF_VAR_policy_bucket_name}" ]; then
+            echo "PROD_POLICY_BUCKET_NAME repository variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${TF_VAR_ingestion_image_uri}" ]; then
+            echo "PROD_INGESTION_IMAGE_URI repository variable is required." >&2
             exit 1
           fi
           terraform -chdir=infra/envs/prod init -reconfigure -input=false \
@@ -354,16 +410,13 @@ jobs:
             -backend-config="region=${AWS_REGION}" \
             -backend-config="use_lockfile=true"
           terraform -chdir=infra/envs/prod apply -auto-approve -input=false \
-            -var="image_uri=${IMAGE_URI}"
+            -var="api_image_uri=${IMAGE_URI}"
 
           prod_api_url="${PROD_API_URL}"
           if [ -z "${prod_api_url}" ]; then
             prod_api_url="$(terraform -chdir=infra/envs/prod output -raw api_function_url 2>/dev/null || true)"
           fi
-          prod_site_bucket="${PROD_SITE_BUCKET}"
-          if [ -z "${prod_site_bucket}" ]; then
-            prod_site_bucket="$(terraform -chdir=infra/envs/prod output -raw site_bucket_name 2>/dev/null || true)"
-          fi
+          prod_site_bucket="${TF_VAR_site_bucket_name}"
           prod_cf_dist_id="${PROD_CLOUDFRONT_DISTRIBUTION_ID}"
           if [ -z "${prod_cf_dist_id}" ]; then
             prod_cf_dist_id="$(terraform -chdir=infra/envs/prod output -raw cloudfront_distribution_id 2>/dev/null || true)"

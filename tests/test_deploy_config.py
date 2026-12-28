@@ -106,11 +106,28 @@ def test_deploy_job_dag_and_image_promotion() -> None:
         f"Only 'build' may run docker build; found: {docker_build_jobs}"
     )
 
+    for env_job in ("build", "deploy-dev", "deploy-prod"):
+        condition = str(jobs[env_job].get("if", ""))
+        assert "github.ref == 'refs/heads/main'" in condition, (
+            f"{env_job} must restrict execution to refs/heads/main"
+        )
+
     for env_job in ("deploy-dev", "deploy-prod"):
         serialized = yaml.safe_dump(jobs[env_job])
+        script = _job_text(jobs[env_job])
         assert "needs.build.outputs.image_uri" in serialized, (
             f"{env_job} must promote needs.build.outputs.image_uri"
         )
+        assert '-var="api_image_uri=${IMAGE_URI}"' in script, (
+            f"{env_job} must pass -var=\"api_image_uri=${{IMAGE_URI}}\""
+        )
+        assert "TF_VAR_site_bucket_name" in serialized
+        assert "TF_VAR_policy_bucket_name" in serialized
+        assert "TF_VAR_ingestion_image_uri" in serialized
+
+    deploy_text = DEPLOY_WORKFLOW.read_text(encoding="utf-8")
+    assert "TF_VAR_image_uri" not in deploy_text
+    assert '-var="image_uri=' not in deploy_text
 
 
 def test_oidc_id_token_permission_scoped_to_aws_jobs() -> None:
@@ -167,11 +184,18 @@ def test_short_eval_checks_relevant_paths_without_extra_actions() -> None:
     assert "--fail-on-regression" not in script
 
     allowed_actions = ("actions/checkout@", "astral-sh/setup-uv@")
+    checkout_steps = []
     for step in eval_job["steps"]:
         if isinstance(step, dict) and "uses" in step:
-            assert str(step["uses"]).startswith(allowed_actions), (
-                f"Unexpected action in short-eval: {step['uses']}"
+            uses_ref = str(step["uses"])
+            assert uses_ref.startswith(allowed_actions), (
+                f"Unexpected action in short-eval: {uses_ref}"
             )
+            if uses_ref.startswith("actions/checkout@"):
+                checkout_steps.append(step)
+
+    assert len(checkout_steps) == 1
+    assert checkout_steps[0].get("with", {}).get("fetch-depth") == 0
 
 
 def test_infra_hcl_invariants_when_present() -> None:
@@ -194,3 +218,10 @@ def test_infra_hcl_invariants_when_present() -> None:
     ).read_text(encoding="utf-8")
     assert "ahmedsh711/resolvedesk" in bootstrap_tf
     assert "use_lockfile" in bootstrap_tf
+
+    dev_vars_tf = (REPO_ROOT / "infra" / "envs" / "dev" / "variables.tf").read_text(
+        encoding="utf-8"
+    )
+    deploy_text = DEPLOY_WORKFLOW.read_text(encoding="utf-8")
+    assert 'variable "api_image_uri"' in dev_vars_tf
+    assert '-var="api_image_uri=${IMAGE_URI}"' in deploy_text
