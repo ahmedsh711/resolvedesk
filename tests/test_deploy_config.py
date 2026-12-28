@@ -218,10 +218,11 @@ def test_infra_hcl_invariants_when_present() -> None:
         assert amount in alarms_tf
     assert "include_credit = false" in alarms_tf
 
-    bootstrap_tf = (
-        REPO_ROOT / "infra" / "bootstrap" / "oidc-and-state" / "main.tf"
-    ).read_text(encoding="utf-8")
-    assert "ahmedsh711/resolvedesk" in bootstrap_tf
+    bootstrap_dir = REPO_ROOT / "infra" / "bootstrap" / "oidc-and-state"
+    bootstrap_tf = (bootstrap_dir / "main.tf").read_text(encoding="utf-8")
+    bootstrap_vars = (bootstrap_dir / "variables.tf").read_text(encoding="utf-8")
+    assert "ahmedsh711/resolvedesk" in bootstrap_vars
+    assert "var.github_repository" in bootstrap_tf
     assert "use_lockfile" in bootstrap_tf
 
     dev_vars_tf = (REPO_ROOT / "infra" / "envs" / "dev" / "variables.tf").read_text(
