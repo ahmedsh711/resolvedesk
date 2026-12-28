@@ -64,6 +64,7 @@ from resolvedesk_api.model_adapter import (
     create_openrouter_config,
 )
 from resolvedesk_api.orchestrator import (
+    PendingTurnTrace,
     ProductionTurnOrchestrator,
     SqlAlchemyDailyUsageStore,
     TurnEvent,
@@ -87,6 +88,7 @@ from resolvedesk_api.schemas import (
     ReadyResponse,
     SendMessageRequest,
 )
+from resolvedesk_api.tracing import CaseTracer
 
 _MAX_IDEMPOTENCY_KEY_LEN = 128
 logger = logging.getLogger(__name__)
@@ -146,23 +148,39 @@ def _format_sse_event(event: TurnEvent) -> str:
     return f"event: {event.event}\ndata: {data_json}\n\n"
 
 
-def _build_default_orchestrator(settings: ApiSettings) -> ProductionTurnOrchestrator:
+def _build_default_orchestrator(
+    settings: ApiSettings,
+    *,
+    tracer: CaseTracer | None = None,
+) -> ProductionTurnOrchestrator:
     retriever = DemoPolicyRetriever()
     if settings.model_mode == "demo":
-        return ProductionTurnOrchestrator(model=DemoModelAdapter(), retriever=retriever)
+        return ProductionTurnOrchestrator(
+            model=DemoModelAdapter(),
+            retriever=retriever,
+            tracer=tracer,
+        )
     if settings.model_mode == "gemini":
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when model_mode='gemini'")
         config = create_gemini_openai_config(model=model_name, api_key=api_key)
-        return ProductionTurnOrchestrator(model=OpenAIModelAdapter(config), retriever=retriever)
+        return ProductionTurnOrchestrator(
+            model=OpenAIModelAdapter(config),
+            retriever=retriever,
+            tracer=tracer,
+        )
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     model_name = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash").strip()
     if not api_key:
         raise ValueError("OPENROUTER_API_KEY is required when model_mode='openrouter'")
     config = create_openrouter_config(model=model_name, api_key=api_key)
-    return ProductionTurnOrchestrator(model=OpenAIModelAdapter(config), retriever=retriever)
+    return ProductionTurnOrchestrator(
+        model=OpenAIModelAdapter(config),
+        retriever=retriever,
+        tracer=tracer,
+    )
 
 
 def _build_cognito_verifier(settings: ApiSettings) -> JwtVerifier:
@@ -204,6 +222,7 @@ def create_app(
     daily_usage_store: DailyUsageStore | None = None,
     rate_limiter: SlidingWindowRateLimiter | None = None,
     spend_limiter: DailySpendLimiter | None = None,
+    tracer: CaseTracer | None = None,
 ) -> FastAPI:
     """Create and configure a FastAPI ResolveDesk application."""
     cognito_enabled = bool(settings.cognito_user_pool_id and settings.cognito_user_pool_id.strip())
@@ -220,7 +239,9 @@ def create_app(
         resolved_session_factory = create_session_factory(engine)
 
     resolved_orchestrator = (
-        orchestrator if orchestrator is not None else _build_default_orchestrator(settings)
+        orchestrator
+        if orchestrator is not None
+        else _build_default_orchestrator(settings, tracer=tracer)
     )
 
     resolved_local_authority: LocalJwtAuthority | None = None
@@ -352,7 +373,7 @@ def create_app(
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         trace_id = get_trace_id(request)
-        logger.exception("Unhandled API error trace_id=%s", trace_id)
+        logger.error("Unhandled API error trace_id=%s error_type=%s", trace_id, type(exc).__name__)
         return make_error_response(
             status_code=500,
             code="internal_error",
@@ -513,6 +534,7 @@ def create_app(
         )
         should_record_external_usage = False
         recorded_spend_microusd = 0
+        pending_trace: PendingTurnTrace | None = None
 
         with resolved_session_factory() as session:
             with session.begin():
@@ -577,6 +599,7 @@ def create_app(
                     saved_events = saved.response_json.get("events", [])
                     cached_events = [TurnEvent.model_validate(item) for item in saved_events]
                     if saved.response_json == expected_payload:
+                        pending_trace = turn_result.pending_trace
                         if use_sql_daily_usage:
                             add_daily_usage(
                                 session,
@@ -587,6 +610,7 @@ def create_app(
                             should_record_external_usage = True
                             recorded_spend_microusd = turn_result.spend_microusd
 
+        resolved_orchestrator.emit_turn_trace(pending_trace)
         if should_record_external_usage:
             resolved_spend_limiter.record_usage(
                 spend_microusd=recorded_spend_microusd,
