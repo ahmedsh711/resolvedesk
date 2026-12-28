@@ -1180,6 +1180,126 @@ def test_extract_kb_evidence_from_json_and_multi_tool_message() -> None:
     ) == ([], "")
 
 
+def test_extract_kb_evidence_from_tau2_numbered_multi_doc_output() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    internal_sections = []
+    for idx in range(1, 13):
+        internal_sections.append(
+            f"## Section {idx}: Account Feature Details\n"
+            f"1. Review eligibility rule #{idx}.\n"
+            f"2. Confirm fee schedule for tier {idx}.\n"
+            + ("Policy detail for Green Account checking terms and conditions. " * 25)
+            + "\n\n---\n"
+        )
+    doc1_body = "## Overview\nGreen Account checking FAQ.\n\n" + "\n".join(internal_sections)
+    doc1 = (
+        "1. FAQ: Green Account (checking)\n"
+        "   ID: doc_bank_accounts_faq_001\n"
+        "   Score: 14.2051\n"
+        f"   Content: {doc1_body}"
+    )
+    doc2 = (
+        "2. Internal: PIN Lock Investigation Protocol - Fraud Risk Scoring\n"
+        "   ID: doc_bank_accounts_bank_accounts_(general)_041\n"
+        "   Score: 12.0317\n"
+        "   Content: Step 1: Verify customer identity.\n"
+        "   Step 2: Calculate fraud risk score before unlocking the PIN.\n"
+        "   ## Escalation Thresholds\n"
+        "   Score >= 70 requires transfer to fraud specialist."
+    )
+    doc3 = (
+        "3. Debit Card Replacement Guide\n"
+        "   ID: doc_debit_cards_replacement_009\n"
+        "   Score: 9.5\n"
+        "   Content: Standard replacement arrives in 5 to 7 business days."
+    )
+    raw_output = f"{doc1}\n\n{doc2}\n\n{doc3}"
+    assert len(raw_output) > 19_000
+
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_kb_numbered",
+            "tool_name": "KB_search",
+            "content": raw_output,
+            "error": False,
+        }
+    )
+
+    assert len(snippets) == 3
+    assert [s.doc_id for s in snippets] == [
+        "doc_bank_accounts_faq_001",
+        "doc_bank_accounts_bank_accounts_(general)_041",
+        "doc_debit_cards_replacement_009",
+    ]
+    assert [s.title for s in snippets] == [
+        "FAQ: Green Account (checking)",
+        "Internal: PIN Lock Investigation Protocol - Fraud Risk Scoring",
+        "Debit Card Replacement Guide",
+    ]
+    assert snippets[0].score == pytest.approx(14.2051)
+    assert snippets[1].score == pytest.approx(12.0317)
+    assert snippets[2].score == pytest.approx(9.5)
+    assert all(0 < len(s.excerpt) <= 500 for s in snippets)
+    assert "Green Account checking FAQ." in snippets[0].excerpt
+    assert "Step 1: Verify customer identity." in snippets[1].excerpt
+    assert "Standard replacement arrives in 5 to 7 business days." in snippets[2].excerpt
+    assert len(summary) <= 600
+    assert "KB_search returned 3 passages:" in summary
+    for snippet in snippets:
+        assert snippet.title in summary
+
+
+def test_extract_kb_evidence_tau2_numbered_edge_cases() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+
+    # Single numbered doc with no Content: label, CRLF line endings, and long title.
+    long_title = "Very Long Policy Title " * 12
+    single = (
+        f"1. {long_title}\r\n"
+        "   ID: doc_single_001\r\n"
+        "   Score: 7.25\r\n"
+        "   Body line without Content prefix.\r\n"
+        "   ## Subheading inside single doc\r\n"
+        "   More details."
+    )
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_single",
+            "tool_name": "KB_search",
+            "content": single,
+            "error": False,
+        }
+    )
+    assert len(snippets) == 1
+    assert snippets[0].doc_id == "doc_single_001"
+    assert snippets[0].score == pytest.approx(7.25)
+    assert len(snippets[0].title) <= 160
+    assert "Body line without Content prefix." in snippets[0].excerpt
+    assert len(summary) <= 600
+
+    # More than 6 numbered docs caps cleanly at 6, and header Score: is not overwritten by body.
+    eight_docs = "\n\n".join(
+        f"{i}. Doc Title {i}\n   ID: num_{i}\n   Score: {20 - i}.5\n"
+        f"   Content: Rule {i}. Score: 999.0"
+        for i in range(1, 9)
+    )
+    capped, capped_summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_eight",
+            "tool_name": "KB_search",
+            "content": eight_docs,
+            "error": False,
+        }
+    )
+    assert len(capped) == 6
+    assert [s.doc_id for s in capped] == [f"num_{i}" for i in range(1, 7)]
+    assert [s.score for s in capped] == [pytest.approx(20 - i + 0.5) for i in range(1, 7)]
+    assert len(capped_summary) <= 600
+
+
 def test_post_handover_stops_looping_on_tool_and_followup_user_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
