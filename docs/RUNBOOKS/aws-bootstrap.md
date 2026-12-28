@@ -81,7 +81,7 @@ terraform -chdir="infra/bootstrap/oidc-and-state" apply -var="state_bucket_name=
 
 ### Record Bootstrap Outputs
 
-Print and save these four outputs (you will pass them to GitHub Actions in Step 3):
+Print and save these four outputs needed for GitHub Actions (you will pass them in Step 3):
 
 ```powershell
 terraform -chdir="infra/bootstrap/oidc-and-state" output
@@ -111,7 +111,7 @@ Keep the generated local `infra/bootstrap/oidc-and-state/terraform.tfstate` file
    ```text
    postgresql+psycopg://<user>:<password>@<neon-host>/<database>?sslmode=require
    ```
-5. Prompt for the `dev` connection string without writing it to a file, run Alembic migrations, seed the deterministic synthetic bank fixtures, and store it in SSM Parameter Store:
+5. Prompt for the `dev` connection string without writing it to a file, run Alembic migrations, seed the deterministic synthetic bank fixtures, and store it in SSM Parameter Store (clear terminal scrollback afterwards or use `Read-Host -AsSecureString` and convert via `[System.Net.NetworkCredential]::new('', $sec).Password` if you share your screen):
    ```powershell
    $DevDbUrl = Read-Host "Paste DEV database URL (postgresql+psycopg://...)"
    $env:DATABASE_URL = $DevDbUrl
@@ -222,11 +222,14 @@ Notes on optional variables:
    Write-Host "Dev API: $DevApiUrl"
    Write-Host "Dev Site: $DevSiteUrl"
    ```
-5. Run the live smoke test:
+5. Run the live smoke test against the deployed Lambda Function URL:
    ```powershell
-   uv run python scripts/smoke_live_api.py --base-url "$DevApiUrl" --check-sse
+   uv run python scripts/smoke_live_api.py --base-url "$DevApiUrl"
    ```
-   Note: `--check-sse` requests `POST /v1/dev/token` and verifies `delta`, `confirmation_required`, and `done` SSE events. Because Terraform deploys Lambda with `RESOLVEDESK_LOCAL_AUTH=0`, `/v1/dev/token` is disabled on the deployed Function URL; run without `--check-sse` to verify `GET /health` and `GET /ready` against live Lambda, and use `--check-sse` against a local or dev-token-enabled instance.
+   This verifies `GET /health` and `GET /ready`. For local or `RESOLVEDESK_LOCAL_AUTH=1` instances only, append `--check-sse` to also request `POST /v1/dev/token` and check the `delta`, `confirmation_required`, and `done` SSE events (deployed Lambda sets `RESOLVEDESK_LOCAL_AUTH=0`, so `/v1/dev/token` returns `404`):
+   ```powershell
+   uv run python scripts/smoke_live_api.py --base-url "http://127.0.0.1:8080" --check-sse
+   ```
 6. Confirm SNS and AWS Budget alert emails:
    - Open the inbox for `ALERT_EMAIL` and click **Confirm subscription** on the SNS confirmation email(s) from `resolvedesk-dev-alerts` (and `resolvedesk-prod-alerts` if deployed).
    - Confirm in AWS Budgets (or with `aws budgets describe-budgets --account-id <account-id>`) that all three monthly budgets (`$5`, `$20`, `$40`) exist with `include_credit = false` in `us-east-1`, and that the `$40` budget also alerts at `80%` forecasted spend.
