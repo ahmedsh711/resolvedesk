@@ -14,6 +14,7 @@ from resolvedesk_api.orchestrator import (
     ProductionTurnOrchestrator,
     SqlAlchemyDailyUsageStore,
     TurnEvent,
+    TurnResult,
 )
 from resolvedesk_api.schemas import (
     AuditItemResponse,
@@ -67,6 +68,7 @@ __all__ = [
     "SendMessageRequest",
     "SqlAlchemyDailyUsageStore",
     "TurnEvent",
+    "TurnResult",
     "create_app",
     "create_app_from_env",
     "create_gemini_openai_config",

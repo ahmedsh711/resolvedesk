@@ -1,6 +1,7 @@
 """FastAPI application factory, security middleware, and HTTP/SSE routes."""
 
 import json
+import logging
 import os
 from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any, Literal
@@ -13,15 +14,18 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, model_validator
 from resolvedesk_bank import (
     BankError,
+    ConversationRecord,
     IdempotencyConflictError,
     InsufficientFundsError,
     InvalidStateError,
     NotFoundError,
+    add_daily_usage,
     compute_request_hash,
     create_bank_engine,
     create_conversation,
     create_session_factory,
     get_conversation,
+    get_daily_usage,
     get_pending_confirmation_for_case,
     list_audit_records_page,
     list_handovers_page,
@@ -32,7 +36,7 @@ from resolvedesk_bank import (
 )
 from resolvedesk_bank import ValidationError as BankValidationError
 from resolvedesk_core.state import new_case_state
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import RequestResponseEndpoint
@@ -85,6 +89,13 @@ from resolvedesk_api.schemas import (
 )
 
 _MAX_IDEMPOTENCY_KEY_LEN = 128
+logger = logging.getLogger(__name__)
+
+
+def _require_customer_id(principal: Principal) -> str:
+    if not principal.customer_id or not principal.customer_id.strip():
+        raise ApiError(401, "invalid_token", "Missing customer identity.")
+    return principal.customer_id
 
 
 class ApiSettings(BaseModel):
@@ -340,12 +351,13 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        _ = exc
+        trace_id = get_trace_id(request)
+        logger.exception("Unhandled API error trace_id=%s", trace_id)
         return make_error_response(
             status_code=500,
             code="internal_error",
             message="An internal error occurred.",
-            trace_id=get_trace_id(request),
+            trace_id=trace_id,
         )
 
     def get_principal(
@@ -408,6 +420,10 @@ def create_app(
                 customer_id=body.customer_id.strip() if body.customer_id else None,
             )
 
+    use_sql_daily_usage = spend_limiter is None and isinstance(
+        resolved_usage_store, SqlAlchemyDailyUsageStore
+    )
+
     @app.post(
         "/v1/conversations",
         response_model=ConversationCreateResponse,
@@ -419,49 +435,53 @@ def create_app(
         idempotency_key_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> JSONResponse:
         idempotency_key = _parse_idempotency_key(idempotency_key_header)
-        assert principal.customer_id is not None  # noqa: S101
+        customer_id = _require_customer_id(principal)
         endpoint_key = "POST /v1/conversations"
         request_hash = compute_request_hash(endpoint_key, principal.actor_id, {})
 
         with resolved_session_factory() as session:
-            cached = lookup_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-            )
-            if cached is not None:
-                return JSONResponse(status_code=cached.status_code, content=cached.response_json)
-
-            case_state = new_case_state()
-            conversation = create_conversation(
-                session,
-                customer_id=principal.customer_id,
-                agent_version=resolved_orchestrator.agent_version,
-                prompt_version=resolved_orchestrator.prompt_version,
-                state_json=case_state.model_dump(mode="json"),
-                case_id=case_state.case_id,
-                thread_id=case_state.thread_id,
-            )
-            payload = ConversationCreateResponse(
-                id=conversation.id,
-                case_id=conversation.case_id,
-                status=conversation.status,
-                agent_version=conversation.agent_version,
-                prompt_version=conversation.prompt_version,
-                created_at=conversation.created_at,
-            ).model_dump(mode="json")
-            save_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-                status_code=201,
-                response_json=payload,
-            )
-            return JSONResponse(status_code=201, content=payload)
+            with session.begin():
+                cached = lookup_api_idempotency(
+                    session,
+                    idempotency_key=idempotency_key,
+                    endpoint=endpoint_key,
+                    actor_id=principal.actor_id,
+                    request_hash=request_hash,
+                )
+                if cached is not None:
+                    response_status = cached.status_code
+                    response_payload = cached.response_json
+                else:
+                    case_state = new_case_state()
+                    conversation = create_conversation(
+                        session,
+                        customer_id=customer_id,
+                        agent_version=resolved_orchestrator.agent_version,
+                        prompt_version=resolved_orchestrator.prompt_version,
+                        state_json=case_state.model_dump(mode="json"),
+                        case_id=case_state.case_id,
+                        thread_id=case_state.thread_id,
+                    )
+                    payload = ConversationCreateResponse(
+                        id=conversation.id,
+                        case_id=conversation.case_id,
+                        status=conversation.status,
+                        agent_version=conversation.agent_version,
+                        prompt_version=conversation.prompt_version,
+                        created_at=conversation.created_at,
+                    ).model_dump(mode="json")
+                    saved = save_api_idempotency(
+                        session,
+                        idempotency_key=idempotency_key,
+                        endpoint=endpoint_key,
+                        actor_id=principal.actor_id,
+                        request_hash=request_hash,
+                        status_code=201,
+                        response_json=payload,
+                    )
+                    response_status = saved.status_code
+                    response_payload = saved.response_json
+        return JSONResponse(status_code=response_status, content=response_payload)
 
     @app.post(
         "/v1/conversations/{conversation_id}/messages",
@@ -481,7 +501,7 @@ def create_app(
         idempotency_key_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> StreamingResponse:
         idempotency_key = _parse_idempotency_key(idempotency_key_header)
-        assert principal.customer_id is not None  # noqa: S101
+        customer_id = _require_customer_id(principal)
         trace_id = get_trace_id(request)
         resolved_rate_limiter.check(principal.actor_id)
 
@@ -491,51 +511,87 @@ def create_app(
             principal.actor_id,
             {"conversation_id": conversation_id, "content": body.content},
         )
+        should_record_external_usage = False
+        recorded_spend_microusd = 0
 
         with resolved_session_factory() as session:
-            conversation = get_conversation(
-                session,
-                conversation_id=conversation_id,
-                customer_id=principal.customer_id,
-            )
-            if conversation is None:
-                raise NotFoundError(f"Conversation {conversation_id!r} not found")
+            with session.begin():
+                conv_stmt = select(ConversationRecord).where(
+                    ConversationRecord.id == conversation_id,
+                    ConversationRecord.customer_id == customer_id,
+                )
+                if session.bind is not None and session.bind.dialect.name == "postgresql":
+                    conv_stmt = conv_stmt.with_for_update()
+                conversation = session.execute(conv_stmt).scalar_one_or_none()
+                if conversation is None:
+                    raise NotFoundError(f"Conversation {conversation_id!r} not found")
 
-            cached = lookup_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-            )
-            if cached is not None:
-                raw_events = cached.response_json.get("events", [])
-                cached_events = [TurnEvent.model_validate(item) for item in raw_events]
-            else:
-                cleaned_content = validate_message_length(
-                    body.content, max_length=settings.max_message_length
-                )
-                resolved_spend_limiter.check_allowed()
-                cached_events = resolved_orchestrator.handle_customer_message(
-                    session,
-                    conversation_id=conversation_id,
-                    authenticated_customer_id=principal.customer_id,
-                    content=cleaned_content,
-                    idempotency_key=idempotency_key,
-                    trace_id=trace_id,
-                )
-                resolved_spend_limiter.record_usage(spend_microusd=0, request_count=1)
-                save_api_idempotency(
+                cached = lookup_api_idempotency(
                     session,
                     idempotency_key=idempotency_key,
                     endpoint=endpoint_key,
                     actor_id=principal.actor_id,
                     request_hash=request_hash,
-                    status_code=200,
-                    response_json={
-                        "events": [ev.model_dump(mode="json") for ev in cached_events]
-                    },
                 )
+                if cached is not None:
+                    raw_events = cached.response_json.get("events", [])
+                    cached_events = [TurnEvent.model_validate(item) for item in raw_events]
+                else:
+                    cleaned_content = validate_message_length(
+                        body.content, max_length=settings.max_message_length
+                    )
+                    if use_sql_daily_usage:
+                        spend_so_far, requests_so_far = get_daily_usage(session)
+                        if (
+                            spend_so_far >= settings.max_daily_spend_microusd
+                            or requests_so_far >= settings.max_daily_requests
+                        ):
+                            raise ApiError(
+                                429,
+                                "daily_spend_limit_reached",
+                                "Daily demo limit reached. Please try again tomorrow.",
+                            )
+                    else:
+                        resolved_spend_limiter.check_allowed()
+
+                    turn_result = resolved_orchestrator.handle_customer_message(
+                        session,
+                        conversation_id=conversation_id,
+                        authenticated_customer_id=customer_id,
+                        content=cleaned_content,
+                        idempotency_key=idempotency_key,
+                        trace_id=trace_id,
+                    )
+                    expected_payload = {
+                        "events": [ev.model_dump(mode="json") for ev in turn_result.events]
+                    }
+                    saved = save_api_idempotency(
+                        session,
+                        idempotency_key=idempotency_key,
+                        endpoint=endpoint_key,
+                        actor_id=principal.actor_id,
+                        request_hash=request_hash,
+                        status_code=200,
+                        response_json=expected_payload,
+                    )
+                    saved_events = saved.response_json.get("events", [])
+                    cached_events = [TurnEvent.model_validate(item) for item in saved_events]
+                    if saved.response_json == expected_payload:
+                        if use_sql_daily_usage:
+                            add_daily_usage(
+                                session,
+                                spend_microusd=turn_result.spend_microusd,
+                                request_count=1,
+                            )
+                        else:
+                            should_record_external_usage = True
+                            recorded_spend_microusd = turn_result.spend_microusd
+
+        if should_record_external_usage:
+            resolved_spend_limiter.record_usage(
+                spend_microusd=recorded_spend_microusd,
+                request_count=1,
+            )
 
         async def event_stream() -> AsyncIterator[str]:
             for event in cached_events:
@@ -630,7 +686,7 @@ def create_app(
         idempotency_key_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> JSONResponse:
         idempotency_key = _parse_idempotency_key(idempotency_key_header)
-        assert principal.customer_id is not None  # noqa: S101
+        customer_id = _require_customer_id(principal)
         endpoint_key = "POST /v1/confirmations"
         request_hash = compute_request_hash(
             endpoint_key,
@@ -639,34 +695,38 @@ def create_app(
         )
 
         with resolved_session_factory() as session:
-            cached = lookup_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-            )
-            if cached is not None:
-                return JSONResponse(status_code=cached.status_code, content=cached.response_json)
-
-            result = resolved_orchestrator.handle_confirmation_answer(
-                session,
-                confirmation_id=confirmation_id,
-                authenticated_customer_id=principal.customer_id,
-                answer=body.answer,
-                idempotency_key=idempotency_key,
-            )
-            payload = result.model_dump(mode="json")
-            save_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-                status_code=200,
-                response_json=payload,
-            )
-            return JSONResponse(status_code=200, content=payload)
+            with session.begin():
+                cached = lookup_api_idempotency(
+                    session,
+                    idempotency_key=idempotency_key,
+                    endpoint=endpoint_key,
+                    actor_id=principal.actor_id,
+                    request_hash=request_hash,
+                )
+                if cached is not None:
+                    response_status = cached.status_code
+                    response_payload = cached.response_json
+                else:
+                    result = resolved_orchestrator.handle_confirmation_answer(
+                        session,
+                        confirmation_id=confirmation_id,
+                        authenticated_customer_id=customer_id,
+                        answer=body.answer,
+                        idempotency_key=idempotency_key,
+                    )
+                    payload = result.model_dump(mode="json")
+                    saved = save_api_idempotency(
+                        session,
+                        idempotency_key=idempotency_key,
+                        endpoint=endpoint_key,
+                        actor_id=principal.actor_id,
+                        request_hash=request_hash,
+                        status_code=200,
+                        response_json=payload,
+                    )
+                    response_status = saved.status_code
+                    response_payload = saved.response_json
+        return JSONResponse(status_code=response_status, content=response_payload)
 
     @app.get(
         "/v1/handovers",
@@ -731,46 +791,50 @@ def create_app(
         )
 
         with resolved_session_factory() as session:
-            cached = lookup_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-            )
-            if cached is not None:
-                return JSONResponse(status_code=cached.status_code, content=cached.response_json)
-
-            row = resolve_handover(
-                session,
-                handover_id=handover_id,
-                staff_id=principal.actor_id,
-                decision=body.decision,
-                note=body.note,
-            )
-            payload = HandoverResponse(
-                id=row.id,
-                case_id=row.case_id,
-                customer_id=row.customer_id,
-                summary=row.summary,
-                reason_code=row.reason_code,
-                evidence_ids=list(row.evidence_ids),
-                assigned_to=row.assigned_to,
-                decision=row.decision,
-                decision_note=row.decision_note,
-                created_at=row.created_at,
-                decided_at=row.decided_at,
-            ).model_dump(mode="json")
-            save_api_idempotency(
-                session,
-                idempotency_key=idempotency_key,
-                endpoint=endpoint_key,
-                actor_id=principal.actor_id,
-                request_hash=request_hash,
-                status_code=200,
-                response_json=payload,
-            )
-            return JSONResponse(status_code=200, content=payload)
+            with session.begin():
+                cached = lookup_api_idempotency(
+                    session,
+                    idempotency_key=idempotency_key,
+                    endpoint=endpoint_key,
+                    actor_id=principal.actor_id,
+                    request_hash=request_hash,
+                )
+                if cached is not None:
+                    response_status = cached.status_code
+                    response_payload = cached.response_json
+                else:
+                    row = resolve_handover(
+                        session,
+                        handover_id=handover_id,
+                        staff_id=principal.actor_id,
+                        decision=body.decision,
+                        note=body.note,
+                    )
+                    payload = HandoverResponse(
+                        id=row.id,
+                        case_id=row.case_id,
+                        customer_id=row.customer_id,
+                        summary=row.summary,
+                        reason_code=row.reason_code,
+                        evidence_ids=list(row.evidence_ids),
+                        assigned_to=row.assigned_to,
+                        decision=row.decision,
+                        decision_note=row.decision_note,
+                        created_at=row.created_at,
+                        decided_at=row.decided_at,
+                    ).model_dump(mode="json")
+                    saved = save_api_idempotency(
+                        session,
+                        idempotency_key=idempotency_key,
+                        endpoint=endpoint_key,
+                        actor_id=principal.actor_id,
+                        request_hash=request_hash,
+                        status_code=200,
+                        response_json=payload,
+                    )
+                    response_status = saved.status_code
+                    response_payload = saved.response_json
+        return JSONResponse(status_code=response_status, content=response_payload)
 
     @app.get(
         "/v1/audit",

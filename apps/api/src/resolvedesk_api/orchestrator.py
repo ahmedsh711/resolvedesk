@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from collections.abc import Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -48,7 +52,7 @@ from resolvedesk_core.gate import (
 )
 from resolvedesk_core.graph import ResolveDeskAgentCore
 from resolvedesk_core.handover import build_handover_packet
-from resolvedesk_core.ports import ModelPort, PolicyRetriever, ToolSpec
+from resolvedesk_core.ports import ModelMessage, ModelPort, ModelResponse, PolicyRetriever, ToolSpec
 from resolvedesk_core.prompts import MAX_OBSERVATION_SUMMARY_CHARS, PROMPT_VERSION
 from resolvedesk_core.state import CaseLimits, CaseState
 from sqlalchemy.orm import Session, sessionmaker
@@ -165,6 +169,73 @@ class TurnEvent(BaseModel):
     data: dict[str, Any]
 
 
+class TurnResult(BaseModel):
+    """Events and measured model spend (micro-USD) produced by one customer turn."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    events: list[TurnEvent]
+    spend_microusd: int = 0
+
+
+class _SpendAccumulator:
+    """Thread-safe per-turn micro-USD accumulator shared across LangGraph worker threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._total_microusd = 0
+
+    def add(self, delta_microusd: int) -> None:
+        if delta_microusd <= 0:
+            return
+        with self._lock:
+            self._total_microusd += delta_microusd
+
+    @property
+    def total_microusd(self) -> int:
+        with self._lock:
+            return self._total_microusd
+
+
+_TURN_SPEND_ACCUMULATOR: ContextVar[_SpendAccumulator | None] = ContextVar(
+    "resolvedesk_turn_spend_accumulator", default=None
+)
+
+
+def _cost_usd_to_microusd(cost_usd: float) -> int:
+    if cost_usd <= 0.0:
+        return 0
+    return int(
+        (Decimal(str(cost_usd)) * Decimal(1_000_000)).to_integral_value(rounding=ROUND_HALF_UP)
+    )
+
+
+class _UsageTrackingModel:
+    """ModelPort wrapper that records per-turn spend in the active turn's accumulator."""
+
+    def __init__(self, inner: ModelPort) -> None:
+        self._inner = inner
+
+    def generate(
+        self,
+        messages: Sequence[ModelMessage],
+        *,
+        response_schema: dict[str, Any] | None = None,
+        temperature: float = 0.0,
+        timeout_s: float = 30.0,
+    ) -> ModelResponse:
+        response = self._inner.generate(
+            messages,
+            response_schema=response_schema,
+            temperature=temperature,
+            timeout_s=timeout_s,
+        )
+        accumulator = _TURN_SPEND_ACCUMULATOR.get()
+        if accumulator is not None:
+            accumulator.add(_cost_usd_to_microusd(response.usage.cost_usd))
+        return response
+
+
 class SqlAlchemyDailyUsageStore:
     """DailyUsageStore backed by the daily_usage SQL table."""
 
@@ -201,7 +272,9 @@ def _now_utc(now: datetime | None) -> datetime:
 
 def _format_minor(amount_minor: Any) -> str:
     if type(amount_minor) is int:
-        return f"${amount_minor / 100:,.2f}"
+        sign = "-" if amount_minor < 0 else ""
+        dollars, cents = divmod(abs(amount_minor), 100)
+        return f"{sign}${dollars:,}.{cents:02d}"
     return str(amount_minor)
 
 
@@ -455,7 +528,7 @@ class ProductionTurnOrchestrator:
         self._agent_version = agent_version
         self._prompt_version = prompt_version
         self._agent_core = ResolveDeskAgentCore(
-            model=model,
+            model=_UsageTrackingModel(model),
             tools=BANK_TOOL_SPECS,
             retriever=retriever,
             limits=limits if limits is not None else CaseLimits(),
@@ -680,7 +753,7 @@ class ProductionTurnOrchestrator:
         idempotency_key: str,
         trace_id: str,
         now: datetime | None = None,
-    ) -> list[TurnEvent]:
+    ) -> TurnResult:
         """Process a customer message through the shared core and emit SSE TurnEvents."""
         _ = trace_id
         ts = _now_utc(now)
@@ -708,100 +781,126 @@ class ProductionTurnOrchestrator:
                 content=notice,
                 now=ts,
             )
-            return [
-                TurnEvent(event="delta", data={"text": notice}),
-                TurnEvent(
-                    event="handover",
-                    data={
-                        "case_id": conversation.case_id,
-                        "reason_code": "already_handed_over",
-                        "message": notice,
-                    },
-                ),
-                TurnEvent(
-                    event="done",
-                    data={"conversation_id": conversation.id, "status": "handed_over"},
-                ),
-            ]
+            return TurnResult(
+                events=[
+                    TurnEvent(event="delta", data={"text": notice}),
+                    TurnEvent(
+                        event="handover",
+                        data={
+                            "case_id": conversation.case_id,
+                            "reason_code": "already_handed_over",
+                            "message": notice,
+                        },
+                    ),
+                    TurnEvent(
+                        event="done",
+                        data={"conversation_id": conversation.id, "status": "handed_over"},
+                    ),
+                ],
+                spend_microusd=0,
+            )
 
         case_state = CaseState.model_validate(conversation.state_json)
         current_event: UserMessageEvent | ToolResultEvent = UserMessageEvent(text=content)
+        spend_acc = _SpendAccumulator()
+        spend_token = _TURN_SPEND_ACCUMULATOR.set(spend_acc)
+        try:
+            for _ in range(_MAX_READ_TOOL_STEPS + 1):
+                decision: Decision
+                decision, case_state = self._agent_core.step(case_state, current_event)
 
-        for _ in range(_MAX_READ_TOOL_STEPS + 1):
-            decision: Decision
-            decision, case_state = self._agent_core.step(case_state, current_event)
+                if isinstance(decision, ReplyDecision):
+                    update_conversation(
+                        session,
+                        conversation_id=conversation.id,
+                        state_json=case_state.model_dump(mode="json"),
+                        now=ts,
+                    )
+                    append_message(
+                        session,
+                        conversation_id=conversation.id,
+                        role="assistant",
+                        content=decision.message,
+                        evidence_ids=decision.evidence_ids,
+                        now=ts,
+                    )
+                    return TurnResult(
+                        events=[
+                            TurnEvent(event="delta", data={"text": decision.message}),
+                            TurnEvent(
+                                event="done",
+                                data={
+                                    "conversation_id": conversation.id,
+                                    "status": conversation.status,
+                                },
+                            ),
+                        ],
+                        spend_microusd=spend_acc.total_microusd,
+                    )
 
-            if isinstance(decision, ReplyDecision):
-                update_conversation(
-                    session,
-                    conversation_id=conversation.id,
-                    state_json=case_state.model_dump(mode="json"),
-                    now=ts,
-                )
-                append_message(
-                    session,
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=decision.message,
-                    evidence_ids=decision.evidence_ids,
-                    now=ts,
-                )
-                return [
-                    TurnEvent(event="delta", data={"text": decision.message}),
-                    TurnEvent(
-                        event="done",
-                        data={"conversation_id": conversation.id, "status": conversation.status},
-                    ),
-                ]
+                if isinstance(decision, HandoverDecision):
+                    events = _record_handover(
+                        session,
+                        conversation=conversation,
+                        case_state=case_state,
+                        customer_id=authenticated_customer_id,
+                        reason_code=decision.reason_code,
+                        customer_message=decision.customer_message,
+                        evidence_ids=list(decision.evidence_ids),
+                        gate_decision=None,
+                        proposal=None,
+                        ts=ts,
+                    )
+                    return TurnResult(
+                        events=events,
+                        spend_microusd=spend_acc.total_microusd,
+                    )
 
-            if isinstance(decision, HandoverDecision):
-                return _record_handover(
+                policy = DEFAULT_ACTION_POLICIES.get(decision.tool_name)
+                if policy is not None and not policy.is_write:
+                    current_event = _execute_read_tool(
+                        session,
+                        authenticated_customer_id=authenticated_customer_id,
+                        decision=decision,
+                    )
+                    continue
+
+                events = self._handle_write_proposal(
                     session,
                     conversation=conversation,
                     case_state=case_state,
-                    customer_id=authenticated_customer_id,
-                    reason_code=decision.reason_code,
-                    customer_message=decision.customer_message,
-                    evidence_ids=list(decision.evidence_ids),
-                    gate_decision=None,
-                    proposal=None,
-                    ts=ts,
-                )
-
-            policy = DEFAULT_ACTION_POLICIES.get(decision.tool_name)
-            if policy is not None and not policy.is_write:
-                current_event = _execute_read_tool(
-                    session,
                     authenticated_customer_id=authenticated_customer_id,
                     decision=decision,
+                    idempotency_key=idempotency_key,
+                    ts=ts,
                 )
-                continue
+                return TurnResult(
+                    events=events,
+                    spend_microusd=spend_acc.total_microusd,
+                )
 
-            return self._handle_write_proposal(
+            fallback_message = (
+                "I could not complete this automatically and am passing your request "
+                "to a specialist."
+            )
+            events = _record_handover(
                 session,
                 conversation=conversation,
                 case_state=case_state,
-                authenticated_customer_id=authenticated_customer_id,
-                decision=decision,
-                idempotency_key=idempotency_key,
+                customer_id=authenticated_customer_id,
+                reason_code="read_loop_limit_exceeded",
+                customer_message=fallback_message,
+                evidence_ids=list(case_state.evidence_ids),
+                gate_decision=None,
+                proposal=None,
                 ts=ts,
             )
-
-        fallback_message = (
-            "I could not complete this automatically and am passing your request to a specialist."
-        )
-        return _record_handover(
-            session,
-            conversation=conversation,
-            case_state=case_state,
-            customer_id=authenticated_customer_id,
-            reason_code="read_loop_limit_exceeded",
-            customer_message=fallback_message,
-            evidence_ids=list(case_state.evidence_ids),
-            gate_decision=None,
-            proposal=None,
-            ts=ts,
-        )
+            return TurnResult(
+                events=events,
+                spend_microusd=spend_acc.total_microusd,
+            )
+        finally:
+            _TURN_SPEND_ACCUMULATOR.reset(spend_token)
 
     def handle_confirmation_answer(
         self,
@@ -889,7 +988,7 @@ class ProductionTurnOrchestrator:
                 answer="refused",
                 status="refused",
                 executed=False,
-                gate_result="block",
+                gate_result=gate_decision.verdict,
                 reason_code=gate_decision.reason_code,
                 proposed_action_id=audit.id,
                 result=None,

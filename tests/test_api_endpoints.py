@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator
+import logging
+from collections.abc import Generator, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -11,27 +13,34 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from resolvedesk_api.app import ApiSettings, create_app
-from resolvedesk_api.demo_model import DemoModelAdapter, DemoPolicyRetriever
+from resolvedesk_api.auth import Principal
+from resolvedesk_api.demo_model import DemoModelAdapter, DemoPolicyRetriever, _format_dollars
 from resolvedesk_api.limits import (
     DailySpendLimiter,
     InMemoryDailyUsageStore,
     SlidingWindowRateLimiter,
 )
 from resolvedesk_api.local_auth import LocalJwtAuthority
-from resolvedesk_api.orchestrator import ProductionTurnOrchestrator
+from resolvedesk_api.orchestrator import ProductionTurnOrchestrator, _format_minor
 from resolvedesk_api.server import create_app_from_env
 from resolvedesk_bank import (
     Account,
+    ApiIdempotencyRecord,
     Base,
+    ConversationRecord,
+    HandoverRecord,
     Transaction,
     create_handover,
     create_session_factory,
+    get_daily_usage,
     list_disputes,
+    list_messages,
     record_proposed_action,
 )
 from resolvedesk_bank.seed import seed_synthetic_bank
 from resolvedesk_core.gate import ActionProposal, CheckResult, GateDecision
 from resolvedesk_core.handover import HandoverPacket
+from resolvedesk_core.ports import ModelMessage, ModelResponse, ModelUsage
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -722,3 +731,234 @@ def test_create_app_from_env_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
             json={"role": "customer", "customer_id": "cust_001"},
         )
         assert token_resp.status_code == 200
+
+
+def test_mutating_endpoints_commit_outer_transaction_to_disk(tmp_path: Path) -> None:
+    db_path = tmp_path / "commit_check.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    sf = create_session_factory(engine)
+    with sf() as seed_session:
+        with seed_session.begin():
+            seed_synthetic_bank(seed_session)
+
+    authority = LocalJwtAuthority()
+    settings = ApiSettings(
+        database_url=db_url,
+        enable_local_auth=True,
+        model_mode="demo",
+    )
+    app = create_app(
+        settings,
+        session_factory=sf,
+        orchestrator=ProductionTurnOrchestrator(
+            model=DemoModelAdapter(),
+            retriever=DemoPolicyRetriever(),
+        ),
+        local_authority=authority,
+        jwt_verifier=authority.build_verifier(),
+    )
+
+    maya = _auth_header(authority, role="customer", customer_id="cust_001")
+    staff = _auth_header(authority, role="staff", actor_id="staff_disk")
+
+    with TestClient(app) as client:
+        conv_resp = client.post(
+            "/v1/conversations",
+            headers={**maya, "Idempotency-Key": "disk-conv-1"},
+        )
+        assert conv_resp.status_code == 201
+        conv_id = conv_resp.json()["id"]
+
+        msg_resp = client.post(
+            f"/v1/conversations/{conv_id}/messages",
+            headers={**maya, "Idempotency-Key": "disk-msg-1"},
+            json={"content": "Please dispute txn_002."},
+        )
+        assert msg_resp.status_code == 200
+        conf_id = _parse_sse_events(msg_resp.text)[1][1]["confirmation_id"]
+
+        conf_resp = client.post(
+            f"/v1/confirmations/{conf_id}",
+            headers={**maya, "Idempotency-Key": "disk-conf-1"},
+            json={"answer": "accepted"},
+        )
+        assert conf_resp.status_code == 200
+        assert conf_resp.json()["executed"] is True
+
+        hov_msg = client.post(
+            f"/v1/conversations/{conv_id}/messages",
+            headers={**maya, "Idempotency-Key": "disk-msg-2"},
+            json={"content": "Please connect me to a human agent."},
+        )
+        hov_id = _parse_sse_events(hov_msg.text)[1][1]["handover_id"]
+
+        dec_resp = client.post(
+            f"/v1/handovers/{hov_id}/decision",
+            headers={**staff, "Idempotency-Key": "disk-dec-1"},
+            json={"decision": "approved", "note": "Committed cleanly."},
+        )
+        assert dec_resp.status_code == 200
+
+    # Verify with a brand-new engine and session reading directly from disk.
+    verify_engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    verify_sf = create_session_factory(verify_engine)
+    try:
+        with verify_sf() as session:
+            assert session.get(ConversationRecord, conv_id) is not None
+            assert len(list_messages(session, conversation_id=conv_id)) >= 4
+            assert any(
+                d.transaction_id == "txn_002"
+                for d in list_disputes(session, customer_id="cust_001")
+            )
+            handover = session.get(HandoverRecord, hov_id)
+            assert handover is not None and handover.decision == "approved"
+            assert session.get(ApiIdempotencyRecord, "disk-conv-1") is not None
+            assert session.get(ApiIdempotencyRecord, "disk-conf-1") is not None
+            assert session.get(ApiIdempotencyRecord, "disk-dec-1") is not None
+            spend_microusd, req_count = get_daily_usage(session)
+            assert req_count == 2
+            assert spend_microusd == 0
+    finally:
+        verify_engine.dispose()
+        engine.dispose()
+
+
+def test_turn_spend_microusd_recorded_and_enforced(tmp_path: Path) -> None:
+    class PricedDemoModel:
+        def __init__(self) -> None:
+            self._inner = DemoModelAdapter()
+
+        def generate(
+            self,
+            messages: Sequence[ModelMessage],
+            *,
+            response_schema: dict[str, Any] | None = None,
+            temperature: float = 0.0,
+            timeout_s: float = 30.0,
+        ) -> ModelResponse:
+            base = self._inner.generate(
+                messages,
+                response_schema=response_schema,
+                temperature=temperature,
+                timeout_s=timeout_s,
+            )
+            return ModelResponse(
+                content=base.content,
+                usage=ModelUsage(
+                    prompt_tokens=100,
+                    completion_tokens=50,
+                    cost_usd=0.0025,
+                ),
+                model=base.model,
+                latency_ms=base.latency_ms,
+            )
+
+    db_url = f"sqlite:///{(tmp_path / 'spend.db').as_posix()}"
+    engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    sf = create_session_factory(engine)
+    with sf() as seed_session:
+        with seed_session.begin():
+            seed_synthetic_bank(seed_session)
+
+    authority = LocalJwtAuthority()
+    app = create_app(
+        ApiSettings(
+            database_url=db_url,
+            enable_local_auth=True,
+            max_daily_spend_microusd=5000,
+            max_daily_requests=100,
+            model_mode="demo",
+        ),
+        session_factory=sf,
+        orchestrator=ProductionTurnOrchestrator(
+            model=PricedDemoModel(),
+            retriever=DemoPolicyRetriever(),
+        ),
+        local_authority=authority,
+        jwt_verifier=authority.build_verifier(),
+    )
+    maya = _auth_header(authority, role="customer", customer_id="cust_001")
+
+    try:
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                headers={**maya, "Idempotency-Key": "spend-conv"},
+            ).json()["id"]
+
+            first = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                headers={**maya, "Idempotency-Key": "spend-msg-1"},
+                json={"content": "Hello"},
+            )
+            assert first.status_code == 200
+
+            with sf() as session:
+                spend_microusd, req_count = get_daily_usage(session)
+                assert spend_microusd == 5000
+                assert req_count == 1
+
+            second = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                headers={**maya, "Idempotency-Key": "spend-msg-2"},
+                json={"content": "Hello again"},
+            )
+            _assert_error_envelope(second, 429, "daily_spend_limit_reached")
+    finally:
+        engine.dispose()
+
+
+def test_unhandled_exception_logged_with_trace_id_without_leaking_detail(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, _, _ = _build_test_app()
+
+    @app.get("/_boom")
+    def _boom() -> dict[str, str]:
+        raise RuntimeError("secret-boom-token")
+
+    with caplog.at_level(logging.ERROR, logger="resolvedesk_api.app"):
+        with TestClient(app, raise_server_exceptions=False) as client:
+            resp = client.get("/_boom")
+
+    _assert_error_envelope(resp, 500, "internal_error")
+    assert "secret-boom-token" not in resp.text
+    trace_id = resp.headers["X-Trace-Id"]
+    assert any(trace_id in record.getMessage() for record in caplog.records)
+
+
+def test_missing_customer_id_returns_401_not_assertion() -> None:
+    class BadCustomerVerifier:
+        def verify_authorization(self, authorization: str | None) -> Principal:
+            _ = authorization
+            return Principal(sub="user_no_cid", role="customer", customer_id=None, actor_id="u1")
+
+    sf = _make_sqlite_session_factory()
+    app = create_app(
+        ApiSettings(database_url="sqlite:///:memory:", enable_local_auth=False, model_mode="demo"),
+        session_factory=sf,
+        orchestrator=ProductionTurnOrchestrator(
+            model=DemoModelAdapter(),
+            retriever=DemoPolicyRetriever(),
+        ),
+        jwt_verifier=BadCustomerVerifier(),  # type: ignore[arg-type]
+    )
+    with TestClient(app) as client:
+        resp = client.post("/v1/conversations", headers={"Idempotency-Key": "no-cid-1"})
+        _assert_error_envelope(resp, 401, "invalid_token")
+
+
+def test_exact_money_formatting_without_float_rounding() -> None:
+    for minor, expected in [
+        (0, "$0.00"),
+        (5, "$0.05"),
+        (1999, "$19.99"),
+        (25000, "$250.00"),
+        (123456, "$1,234.56"),
+        (-3500, "-$35.00"),
+    ]:
+        assert _format_dollars(minor) == expected
+        assert _format_minor(minor) == expected

@@ -236,7 +236,9 @@ def _extract_minor_amount(text: str, *, default_minor: int) -> int:
 
 
 def _format_dollars(amount_minor: int) -> str:
-    return f"${amount_minor / 100:,.2f}"
+    sign = "-" if amount_minor < 0 else ""
+    dollars, cents = divmod(abs(amount_minor), 100)
+    return f"{sign}${dollars:,}.{cents:02d}"
 
 
 def _extract_latest_user_text(context: dict[str, Any]) -> str:
