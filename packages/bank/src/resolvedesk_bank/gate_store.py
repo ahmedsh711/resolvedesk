@@ -1,5 +1,8 @@
 """Persistence layer for confirmations, action gate audits, handovers, and gated writes."""
 
+import base64
+import binascii
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -18,7 +21,7 @@ from resolvedesk_core.gate import (
 )
 from resolvedesk_core.handover import HandoverPacket, build_handover_packet
 from resolvedesk_core.state import CaseState
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, SessionTransaction
 
 from resolvedesk_bank.errors import BankError, InvalidStateError, NotFoundError, ValidationError
@@ -36,10 +39,13 @@ from resolvedesk_bank.service import _tx as _service_tx
 
 ExecutionStatus = Literal["not_executed", "executed", "failed"]
 ConfirmationAnswer = Literal["accepted", "refused"]
+HandoverDecision = Literal["approved", "rejected", "completed_manually"]
 
 _MIN_TTL_SECONDS = 1
 _MAX_TTL_SECONDS = 900
 _MAX_IDEMPOTENCY_KEY_LEN = 128
+_MAX_PAGE_LIMIT = 100
+_VALID_HANDOVER_DECISIONS = ("approved", "rejected", "completed_manually")
 _DUP_SUFFIX_RE = re.compile(r"::dup::[0-9a-f]{8}$")
 
 
@@ -344,6 +350,171 @@ def list_handovers(session: Session, *, pending_only: bool = True) -> list[Hando
         stmt = stmt.where(HandoverRecord.decision.is_(None))
     stmt = stmt.order_by(HandoverRecord.created_at.asc(), HandoverRecord.id.asc())
     return list(session.scalars(stmt).all())
+
+
+def encode_cursor(ts: datetime, record_id: str) -> str:
+    """Encode a timezone-aware timestamp and record id into a URL-safe base64 JSON cursor."""
+    if not isinstance(ts, datetime) or ts.tzinfo is None or ts.utcoffset() is None:
+        raise ValidationError("cursor timestamp must be timezone-aware")
+    cleaned_id = _validate_non_empty(record_id, "record_id")
+    payload = json.dumps(
+        {"ts": ts.astimezone(UTC).isoformat(), "id": cleaned_id},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def decode_cursor(cursor: str) -> tuple[datetime, str]:
+    """Decode a URL-safe base64 JSON cursor into (utc_timestamp, record_id)."""
+    if not isinstance(cursor, str) or not cursor.strip():
+        raise ValidationError("cursor must be a non-empty string")
+    raw_cursor = cursor.strip()
+    try:
+        decoded_bytes = base64.b64decode(raw_cursor.encode("ascii"), altchars=b"-_", validate=True)
+        decoded_text = decoded_bytes.decode("utf-8")
+        data = json.loads(decoded_text)
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError) as exc:
+        raise ValidationError("Invalid pagination cursor") from exc
+
+    if not isinstance(data, dict):
+        raise ValidationError("Invalid pagination cursor payload")
+    if set(data.keys()) != {"ts", "id"}:
+        raise ValidationError("Pagination cursor must contain exactly 'ts' and 'id' fields")
+    ts_raw = data.get("ts")
+    record_id = data.get("id")
+    if (
+        not isinstance(ts_raw, str)
+        or not isinstance(record_id, str)
+        or not record_id
+        or record_id != record_id.strip()
+    ):
+        raise ValidationError("Pagination cursor must contain string 'ts' and 'id' fields")
+    try:
+        parsed_ts = datetime.fromisoformat(ts_raw)
+    except ValueError as exc:
+        raise ValidationError("Pagination cursor timestamp is invalid") from exc
+    if parsed_ts.tzinfo is None or parsed_ts.utcoffset() is None:
+        raise ValidationError("Pagination cursor timestamp must be timezone-aware")
+    return (parsed_ts.astimezone(UTC), record_id)
+
+
+def _validate_page_limit(limit: int) -> int:
+    if type(limit) is not int or not (1 <= limit <= _MAX_PAGE_LIMIT):
+        raise ValidationError(f"limit must be an integer between 1 and {_MAX_PAGE_LIMIT}")
+    return limit
+
+
+def resolve_handover(
+    session: Session,
+    *,
+    handover_id: str,
+    staff_id: str,
+    decision: HandoverDecision,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> HandoverRecord:
+    """Resolve a pending handover idempotently with staff ownership and decision audit."""
+    handover_id = _validate_non_empty(handover_id, "handover_id", max_length=64)
+    staff_id = _validate_non_empty(staff_id, "staff_id", max_length=128)
+    if decision not in _VALID_HANDOVER_DECISIONS:
+        raise ValidationError(
+            "decision must be 'approved', 'rejected', or 'completed_manually'"
+        )
+    if note is not None and not isinstance(note, str):
+        raise ValidationError("note must be a string or None")
+    normalized_note = None if note is None else (note.strip() or None)
+    ts = _ensure_utc(now)
+
+    with _tx(session):
+        stmt = _maybe_for_update(
+            select(HandoverRecord).where(HandoverRecord.id == handover_id),
+            session,
+        )
+        record = session.execute(stmt).scalar_one_or_none()
+        if record is None:
+            raise NotFoundError(f"Handover {handover_id!r} not found")
+        if record.decision is not None:
+            if (
+                record.decision == decision
+                and record.assigned_to == staff_id
+                and record.decision_note == normalized_note
+            ):
+                return record
+            raise InvalidStateError(f"Handover was already decided as {record.decision!r}")
+
+        record.assigned_to = staff_id
+        record.decision = decision
+        record.decision_note = normalized_note
+        record.decided_at = ts
+        session.flush()
+        return record
+
+
+def list_handovers_page(
+    session: Session,
+    *,
+    pending_only: bool = True,
+    limit: int = 20,
+    cursor: str | None = None,
+) -> tuple[list[HandoverRecord], str | None]:
+    """Return a cursor-paginated slice of handovers ordered by (created_at, id) ascending."""
+    page_limit = _validate_page_limit(limit)
+    stmt = select(HandoverRecord)
+    if pending_only:
+        stmt = stmt.where(HandoverRecord.decision.is_(None))
+    if cursor is not None:
+        cursor_ts, cursor_id = decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                HandoverRecord.created_at > cursor_ts,
+                and_(
+                    HandoverRecord.created_at == cursor_ts,
+                    HandoverRecord.id > cursor_id,
+                ),
+            )
+        )
+    stmt = stmt.order_by(HandoverRecord.created_at.asc(), HandoverRecord.id.asc()).limit(
+        page_limit + 1
+    )
+    rows = list(session.scalars(stmt).all())
+    if len(rows) > page_limit:
+        page = rows[:page_limit]
+        last = page[-1]
+        return page, encode_cursor(_from_db_utc(last.created_at), last.id)
+    return rows, None
+
+
+def list_audit_records_page(
+    session: Session,
+    *,
+    case_id: str,
+    limit: int = 50,
+    cursor: str | None = None,
+) -> tuple[list[ProposedActionRecord], str | None]:
+    """Return a cursor-paginated slice of audit records for a case ordered ascending."""
+    case_id = _validate_non_empty(case_id, "case_id", max_length=128)
+    page_limit = _validate_page_limit(limit)
+    stmt = select(ProposedActionRecord).where(ProposedActionRecord.case_id == case_id)
+    if cursor is not None:
+        cursor_ts, cursor_id = decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                ProposedActionRecord.created_at > cursor_ts,
+                and_(
+                    ProposedActionRecord.created_at == cursor_ts,
+                    ProposedActionRecord.id > cursor_id,
+                ),
+            )
+        )
+    stmt = stmt.order_by(
+        ProposedActionRecord.created_at.asc(), ProposedActionRecord.id.asc()
+    ).limit(page_limit + 1)
+    rows = list(session.scalars(stmt).all())
+    if len(rows) > page_limit:
+        page = rows[:page_limit]
+        last = page[-1]
+        return page, encode_cursor(_from_db_utc(last.created_at), last.id)
+    return rows, None
 
 
 def build_gate_context(

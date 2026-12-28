@@ -3,6 +3,7 @@
 import os
 from logging.config import fileConfig
 
+import resolvedesk_bank.conversation_models  # noqa: F401
 import resolvedesk_bank.gate_models  # noqa: F401
 import resolvedesk_bank.policy_models  # noqa: F401
 from alembic import context
