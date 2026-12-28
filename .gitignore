@@ -19,6 +19,11 @@ htmlcov/
 # Node / Web
 node_modules/
 .next/
+apps/web/out/
+apps/web/playwright-report/
+apps/web/test-results/
+apps/web/next-env.d.ts
+*.tsbuildinfo
 
 # Logs
 logs/
