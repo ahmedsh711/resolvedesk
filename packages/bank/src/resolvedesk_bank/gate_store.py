@@ -378,9 +378,16 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
 
     if not isinstance(data, dict):
         raise ValidationError("Invalid pagination cursor payload")
+    if set(data.keys()) != {"ts", "id"}:
+        raise ValidationError("Pagination cursor must contain exactly 'ts' and 'id' fields")
     ts_raw = data.get("ts")
     record_id = data.get("id")
-    if not isinstance(ts_raw, str) or not isinstance(record_id, str) or not record_id.strip():
+    if (
+        not isinstance(ts_raw, str)
+        or not isinstance(record_id, str)
+        or not record_id
+        or record_id != record_id.strip()
+    ):
         raise ValidationError("Pagination cursor must contain string 'ts' and 'id' fields")
     try:
         parsed_ts = datetime.fromisoformat(ts_raw)

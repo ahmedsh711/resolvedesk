@@ -194,6 +194,8 @@ def append_message(
         raise ValidationError("role must be 'customer', 'assistant', or 'system'")
     if not isinstance(content, str) or not content.strip():
         raise ValidationError("content must not be empty")
+    if isinstance(evidence_ids, (str, bytes)):
+        raise ValidationError("evidence_ids must be a sequence of strings")
     for item in evidence_ids:
         if not isinstance(item, str):
             raise ValidationError("evidence_ids must contain strings")
@@ -348,32 +350,33 @@ def save_api_idempotency(
     resolved_response = _validate_dict(response_json, "response_json")
     ts = _ensure_utc(now)
 
-    existing = lookup_api_idempotency(
-        session,
-        idempotency_key=idempotency_key,
-        endpoint=endpoint,
-        actor_id=actor_id,
-        request_hash=request_hash,
-    )
-    if existing is not None:
-        return existing
-
-    record = ApiIdempotencyRecord(
-        idempotency_key=idempotency_key,
-        endpoint=endpoint,
-        actor_id=actor_id,
-        request_hash=request_hash,
-        status_code=status_code,
-        response_json=resolved_response,
-        created_at=ts,
-    )
     try:
         with _tx(session):
+            existing = lookup_api_idempotency(
+                session,
+                idempotency_key=idempotency_key,
+                endpoint=endpoint,
+                actor_id=actor_id,
+                request_hash=request_hash,
+            )
+            if existing is not None:
+                return existing
+
+            record = ApiIdempotencyRecord(
+                idempotency_key=idempotency_key,
+                endpoint=endpoint,
+                actor_id=actor_id,
+                request_hash=request_hash,
+                status_code=status_code,
+                response_json=resolved_response,
+                created_at=ts,
+            )
             session.add(record)
             session.flush()
-        return record
+            return record
     except IntegrityError:
-        concurrent = session.get(ApiIdempotencyRecord, idempotency_key)
+        with _tx(session):
+            concurrent = session.get(ApiIdempotencyRecord, idempotency_key)
         if concurrent is None:
             raise
         return _assert_idempotency_match(

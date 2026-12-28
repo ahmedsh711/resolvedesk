@@ -1,5 +1,7 @@
 """Tests for conversation, message, API idempotency, daily usage, handover, and cursor stores."""
 
+import base64
+import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -9,6 +11,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from resolvedesk_bank import (
+    ApiIdempotencyRecord,
     Base,
     ConfirmationRecord,
     ConversationRecord,
@@ -246,6 +249,26 @@ def _exercise_store_contract(engine: Engine, *, alice_id: str, bob_id: str) -> N
             is None
         )
 
+        # Reject bare str / bytes passed as evidence_ids
+        with pytest.raises(ValidationError):
+            append_message(
+                session,
+                conversation_id=conv.id,
+                role="assistant",
+                content="Bad evidence container",
+                evidence_ids="pol_ev_1",
+                now=_BASE_TIME,
+            )
+        with pytest.raises(ValidationError):
+            append_message(
+                session,
+                conversation_id=conv.id,
+                role="assistant",
+                content="Bad evidence bytes",
+                evidence_ids=b"pol_ev_1",  # type: ignore[arg-type]
+                now=_BASE_TIME,
+            )
+
         # Messages ordering (including identical timestamp tie-breaker)
         msg_a = append_message(
             session,
@@ -375,6 +398,27 @@ def _exercise_store_contract(engine: Engine, *, alice_id: str, bob_id: str) -> N
                 status_code=True,  # type: ignore[arg-type]
                 response_json={},
             )
+
+        # Verify standalone save_api_idempotency commits cleanly on a fresh session
+        fresh_key = f"api_key_fresh_{alice_id}"
+        fresh_hash = compute_request_hash("POST /fresh", alice_id, {"ok": True})
+        with factory() as writer_session:
+            save_api_idempotency(
+                writer_session,
+                idempotency_key=fresh_key,
+                endpoint="POST /fresh",
+                actor_id=alice_id,
+                request_hash=fresh_hash,
+                status_code=202,
+                response_json={"accepted": True},
+                now=_BASE_TIME,
+            )
+        with factory() as reader_session:
+            persisted = reader_session.get(ApiIdempotencyRecord, fresh_key)
+            assert persisted is not None
+            assert persisted.status_code == 202
+            assert persisted.request_hash == fresh_hash
+            assert persisted.response_json == {"accepted": True}
 
         # Daily usage
         assert get_daily_usage(session, usage_date="2026-12-27") == (0, 0)
@@ -550,15 +594,22 @@ def test_cursor_encode_decode_validation() -> None:
     with pytest.raises(ValidationError):
         encode_cursor(_BASE_TIME, "   ")
 
+    def _b64_json(obj: object) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+
     for bad_cursor in [
         "",
         "not-valid-base64!!!",
-        "e30=",  # {}
-        "WzEsMl0=",  # [1,2]
-        "eyJ0cyI6IjIwMjYtMTItMjdUMTI6MDA6MDAiLCJpZCI6Imhvdl8xIn0=",  # naive ts
-        "eyJ0cyI6Im5vdC1hLWRhdGUiLCJpZCI6Imhvdl8xIn0=",  # invalid ts
-        "eyJ0cyI6MTIzLCJpZCI6Imhvdl8xIn0=",  # non-string ts
-        "eyJ0cyI6IjIwMjYtMTItMjdUMTI6MDA6MDBaIiwiaWQiOjEyM30=",  # non-string id
+        _b64_json({}),
+        _b64_json([1, 2]),
+        _b64_json({"ts": "2026-12-27T12:00:00", "id": "hov_1"}),  # naive ts
+        _b64_json({"ts": "not-a-date", "id": "hov_1"}),  # invalid ts
+        _b64_json({"ts": 123, "id": "hov_1"}),  # non-string ts
+        _b64_json({"ts": "2026-12-27T12:00:00Z", "id": 123}),  # non-string id
+        _b64_json({"ts": "2026-12-27T12:00:00Z"}),  # missing id
+        _b64_json({"id": "hov_1"}),  # missing ts
+        _b64_json({"ts": "2026-12-27T12:00:00Z", "id": "hov_1", "extra": "x"}),  # extra key
+        _b64_json({"ts": "2026-12-27T12:00:00Z", "id": " hov_1 "}),  # unstripped id
     ]:
         with pytest.raises(ValidationError):
             decode_cursor(bad_cursor)
@@ -692,6 +743,62 @@ def test_postgres_migration_round_trip_and_store_contract(postgres_url: str) -> 
         with ThreadPoolExecutor(max_workers=6) as pool:
             codes = list(pool.map(_save_race, range(6)))
         assert codes == [200] * 6
+
+        # Verify persisted row from a brand-new session and conflict on mismatched hash.
+        with factory() as verify_session:
+            row = verify_session.get(ApiIdempotencyRecord, "race_key_1")
+            assert row is not None
+            assert row.status_code == 200
+            assert row.request_hash == race_hash
+            assert row.response_json == {"ok": True}
+
+            with pytest.raises(IdempotencyConflictError):
+                save_api_idempotency(
+                    verify_session,
+                    idempotency_key="race_key_1",
+                    endpoint="POST /race",
+                    actor_id="cust_001",
+                    request_hash="f" * 64,
+                    status_code=200,
+                    response_json={"ok": False},
+                    now=_BASE_TIME,
+                )
+
+        # Concurrent race with mismatched hash: one succeeds, mismatched call raises conflict.
+        mismatch_hash_a = compute_request_hash("POST /race-conflict", "cust_001", {"v": "a"})
+        mismatch_hash_b = compute_request_hash("POST /race-conflict", "cust_001", {"v": "b"})
+
+        def _save_mismatch(i: int) -> str:
+            h = mismatch_hash_a if i % 2 == 0 else mismatch_hash_b
+            with factory() as worker_session:
+                try:
+                    rec = save_api_idempotency(
+                        worker_session,
+                        idempotency_key="race_conflict_key",
+                        endpoint="POST /race-conflict",
+                        actor_id="cust_001",
+                        request_hash=h,
+                        status_code=201,
+                        response_json={"hash": h},
+                        now=_BASE_TIME,
+                    )
+                    return f"ok:{rec.request_hash}"
+                except IdempotencyConflictError:
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(_save_mismatch, range(6)))
+        assert "conflict" in outcomes
+        ok_outcomes = [o for o in outcomes if o.startswith("ok:")]
+        assert len(ok_outcomes) == 3
+        assert len(set(ok_outcomes)) == 1
+        winning_hash = ok_outcomes[0].removeprefix("ok:")
+        with factory() as verify_session:
+            row = verify_session.get(ApiIdempotencyRecord, "race_conflict_key")
+            assert row is not None
+            assert row.status_code == 201
+            assert row.request_hash == winning_hash
+            assert row.response_json == {"hash": winning_hash}
 
         with factory() as session:
             rows = list(session.scalars(select(ConversationRecord)).all())
