@@ -12,6 +12,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
 from resolvedesk_api.app import ApiSettings, create_app
+from resolvedesk_api.tracing import create_tracer_from_env
 
 _DEFAULT_DATABASE_URL = "sqlite:///./resolvedesk_local.db"
 _DEFAULT_CORS_ORIGINS = ("http://localhost:3000", "http://127.0.0.1:3000")
@@ -104,4 +105,8 @@ def create_app_from_env() -> FastAPI:
         with session_factory() as session:
             seed_synthetic_bank(session)
 
-    return create_app(settings, session_factory=session_factory)
+    return create_app(
+        settings,
+        session_factory=session_factory,
+        tracer=create_tracer_from_env(),
+    )
