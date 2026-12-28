@@ -16,6 +16,7 @@ from resolvedesk_api.orchestrator import (
     TurnEvent,
     TurnResult,
 )
+from resolvedesk_api.pii_masking import mask_pii_payload, mask_pii_text
 from resolvedesk_api.schemas import (
     AuditItemResponse,
     AuditPageResponse,
@@ -37,6 +38,13 @@ from resolvedesk_api.schemas import (
     SendMessageRequest,
 )
 from resolvedesk_api.server import create_app_from_env
+from resolvedesk_api.tracing import (
+    CaseTracer,
+    CaseTraceRecord,
+    InMemoryCaseTracer,
+    LangfuseCaseTracer,
+    create_tracer_from_env,
+)
 
 __version__ = "0.1.0"
 
@@ -45,6 +53,8 @@ __all__ = [
     "ApiSettings",
     "AuditItemResponse",
     "AuditPageResponse",
+    "CaseTraceRecord",
+    "CaseTracer",
     "ConfirmActionRequest",
     "ConfirmActionResponse",
     "ConversationCreateResponse",
@@ -59,6 +69,8 @@ __all__ = [
     "HandoverPageResponse",
     "HandoverResponse",
     "HealthResponse",
+    "InMemoryCaseTracer",
+    "LangfuseCaseTracer",
     "MessageResponse",
     "OpenAIModelAdapter",
     "OpenAIModelConfig",
@@ -73,5 +85,8 @@ __all__ = [
     "create_app_from_env",
     "create_gemini_openai_config",
     "create_openrouter_config",
+    "create_tracer_from_env",
+    "mask_pii_payload",
+    "mask_pii_text",
     "redact_model_secrets",
 ]

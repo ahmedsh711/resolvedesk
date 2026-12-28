@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
+import time
 from collections.abc import Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -12,10 +14,11 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 from resolvedesk_bank import (
     BankError,
     ConversationRecord,
+    Customer,
     InvalidStateError,
     NotFoundError,
     add_daily_usage,
@@ -51,18 +54,34 @@ from resolvedesk_core.gate import (
     evaluate_action_gate,
 )
 from resolvedesk_core.graph import ResolveDeskAgentCore
-from resolvedesk_core.handover import build_handover_packet
-from resolvedesk_core.ports import ModelMessage, ModelPort, ModelResponse, PolicyRetriever, ToolSpec
+from resolvedesk_core.handover import HandoverPacket, build_handover_packet
+from resolvedesk_core.ports import (
+    ModelMessage,
+    ModelPort,
+    ModelResponse,
+    PolicyPassage,
+    PolicyRetriever,
+    ToolSpec,
+)
 from resolvedesk_core.prompts import MAX_OBSERVATION_SUMMARY_CHARS, PROMPT_VERSION
 from resolvedesk_core.state import CaseLimits, CaseState
 from sqlalchemy.orm import Session, sessionmaker
 
+from resolvedesk_api.pii_masking import mask_pii_text
 from resolvedesk_api.schemas import ConfirmActionResponse
+from resolvedesk_api.tracing import CaseTracer, CaseTraceRecord
 
 AGENT_VERSION = "resolvedesk-agent-v1"
 _MAX_READ_TOOL_STEPS = 4
 _CONFIRMATION_TTL_SECONDS = 300
 _MAX_IDEMPOTENCY_KEY_LEN = 128
+_MAX_TRACE_PREVIEW_CHARS = 200
+_MODEL_UNAVAILABLE_MESSAGE = (
+    "Our automated assistant is temporarily unavailable, so a human specialist "
+    "is taking over your request."
+)
+
+logger = logging.getLogger(__name__)
 
 EventName = Literal["delta", "confirmation_required", "action_blocked", "handover", "done"]
 
@@ -178,27 +197,58 @@ class TurnResult(BaseModel):
     spend_microusd: int = 0
 
 
-class _SpendAccumulator:
-    """Thread-safe per-turn micro-USD accumulator shared across LangGraph worker threads."""
+class _ModelUnavailableError(Exception):
+    """Internal wrapper carrying only the exception class name of a failed model call."""
+
+    def __init__(self, error_type: str) -> None:
+        super().__init__(error_type)
+        self.error_type = error_type
+
+
+class _TurnTelemetryAccumulator:
+    """Thread-safe per-turn spend, call count, model name, and search latency accumulator."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total_microusd = 0
+        self._model_calls = 0
+        self._model_name = ""
+        self._search_latency_ms = 0.0
 
-    def add(self, delta_microusd: int) -> None:
-        if delta_microusd <= 0:
+    def record_model_call_attempt(self) -> None:
+        with self._lock:
+            self._model_calls += 1
+
+    def record_model_response(self, delta_microusd: int, model_name: str) -> None:
+        with self._lock:
+            if delta_microusd > 0:
+                self._total_microusd += delta_microusd
+            if model_name.strip():
+                self._model_name = model_name.strip()
+
+    def add_search_latency_ms(self, elapsed_ms: float) -> None:
+        if elapsed_ms <= 0.0:
             return
         with self._lock:
-            self._total_microusd += delta_microusd
+            self._search_latency_ms += elapsed_ms
 
     @property
     def total_microusd(self) -> int:
         with self._lock:
             return self._total_microusd
 
+    def snapshot(self) -> tuple[int, int, str, float]:
+        with self._lock:
+            return (
+                self._total_microusd,
+                self._model_calls,
+                self._model_name,
+                self._search_latency_ms,
+            )
 
-_TURN_SPEND_ACCUMULATOR: ContextVar[_SpendAccumulator | None] = ContextVar(
-    "resolvedesk_turn_spend_accumulator", default=None
+
+_TURN_TELEMETRY: ContextVar[_TurnTelemetryAccumulator | None] = ContextVar(
+    "resolvedesk_turn_telemetry", default=None
 )
 
 
@@ -211,7 +261,7 @@ def _cost_usd_to_microusd(cost_usd: float) -> int:
 
 
 class _UsageTrackingModel:
-    """ModelPort wrapper that records per-turn spend in the active turn's accumulator."""
+    """ModelPort wrapper recording per-turn telemetry and isolating provider failures."""
 
     def __init__(self, inner: ModelPort) -> None:
         self._inner = inner
@@ -224,16 +274,42 @@ class _UsageTrackingModel:
         temperature: float = 0.0,
         timeout_s: float = 30.0,
     ) -> ModelResponse:
-        response = self._inner.generate(
-            messages,
-            response_schema=response_schema,
-            temperature=temperature,
-            timeout_s=timeout_s,
-        )
-        accumulator = _TURN_SPEND_ACCUMULATOR.get()
+        accumulator = _TURN_TELEMETRY.get()
         if accumulator is not None:
-            accumulator.add(_cost_usd_to_microusd(response.usage.cost_usd))
+            accumulator.record_model_call_attempt()
+        try:
+            response = self._inner.generate(
+                messages,
+                response_schema=response_schema,
+                temperature=temperature,
+                timeout_s=timeout_s,
+            )
+        except (BankError, ValidationError):
+            raise
+        except Exception as exc:
+            raise _ModelUnavailableError(type(exc).__name__) from None
+        if accumulator is not None:
+            accumulator.record_model_response(
+                _cost_usd_to_microusd(response.usage.cost_usd),
+                response.model,
+            )
         return response
+
+
+class _TimingPolicyRetriever:
+    """PolicyRetriever wrapper accumulating per-turn retrieval latency."""
+
+    def __init__(self, inner: PolicyRetriever) -> None:
+        self._inner = inner
+
+    def search(self, query: str, *, top_k: int = 10) -> list[PolicyPassage]:
+        started = time.perf_counter()
+        try:
+            return self._inner.search(query, top_k=top_k)
+        finally:
+            accumulator = _TURN_TELEMETRY.get()
+            if accumulator is not None:
+                accumulator.add_search_latency_ms((time.perf_counter() - started) * 1000.0)
 
 
 class SqlAlchemyDailyUsageStore:
@@ -513,6 +589,103 @@ def _record_handover(
     ]
 
 
+def _dedup_evidence_ids(evidence_ids: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw_id in evidence_ids:
+        item = raw_id.strip()
+        if item and item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned
+
+
+def _record_model_unavailable_handover(
+    session: Session,
+    *,
+    conversation: ConversationRecord,
+    case_state: CaseState,
+    customer_id: str,
+    ts: datetime,
+) -> list[TurnEvent]:
+    evidence_ids = _dedup_evidence_ids(case_state.evidence_ids)
+    packet = HandoverPacket(
+        case_id=case_state.case_id,
+        customer_id=customer_id,
+        reason_code="model_unavailable",
+        request_summary="Automated assistant unavailable; human review required.",
+        evidence_ids=evidence_ids,
+        steps_taken=case_state.steps_used,
+        blocked_tool=None,
+        failed_checks=[],
+        staff_summary=(
+            f"Case {case_state.case_id} escalated: automated assistant unavailable "
+            "(model_unavailable)."
+        ),
+    )
+    handover = create_handover(session, packet=packet, now=ts)
+    update_conversation(
+        session,
+        conversation_id=conversation.id,
+        status="handed_over",
+        state_json=case_state.model_dump(mode="json"),
+        pending_proposal_json=None,
+        now=ts,
+    )
+    append_message(
+        session,
+        conversation_id=conversation.id,
+        role="assistant",
+        content=_MODEL_UNAVAILABLE_MESSAGE,
+        evidence_ids=evidence_ids,
+        now=ts,
+    )
+    return [
+        TurnEvent(event="delta", data={"text": _MODEL_UNAVAILABLE_MESSAGE}),
+        TurnEvent(
+            event="handover",
+            data={
+                "handover_id": handover.id,
+                "case_id": case_state.case_id,
+                "reason_code": "model_unavailable",
+                "message": _MODEL_UNAVAILABLE_MESSAGE,
+                "evidence_ids": evidence_ids,
+            },
+        ),
+        TurnEvent(
+            event="done",
+            data={"conversation_id": conversation.id, "status": "handed_over"},
+        ),
+    ]
+
+
+def _load_pii_hints(
+    session: Session,
+    customer_id: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    customer = session.get(Customer, customer_id)
+    if customer is None:
+        return (), ()
+    names = (customer.full_name,) if customer.full_name and customer.full_name.strip() else ()
+    emails = (customer.email,) if customer.email and customer.email.strip() else ()
+    return names, emails
+
+
+def _extract_outcome_trace_fields(
+    events: Sequence[TurnEvent],
+) -> tuple[bool, str | None, str | None]:
+    for event in events:
+        if event.event == "handover":
+            raw_reason = event.data.get("reason_code")
+            return True, "needs_human", str(raw_reason) if raw_reason else None
+        if event.event == "action_blocked":
+            raw_reason = event.data.get("reason_code")
+            return False, "block", str(raw_reason) if raw_reason else None
+        if event.event == "confirmation_required":
+            return False, "allow", "confirmation_required"
+    return False, None, None
+
+
 class ProductionTurnOrchestrator:
     """Runs one customer turn or confirmation answer through the shared ResolveDeskAgentCore."""
 
@@ -524,15 +697,76 @@ class ProductionTurnOrchestrator:
         limits: CaseLimits | None = None,
         agent_version: str = AGENT_VERSION,
         prompt_version: str = PROMPT_VERSION,
+        tracer: CaseTracer | None = None,
     ) -> None:
         self._agent_version = agent_version
         self._prompt_version = prompt_version
+        self._tracer = tracer
+        wrapped_retriever = _TimingPolicyRetriever(retriever) if retriever is not None else None
         self._agent_core = ResolveDeskAgentCore(
             model=_UsageTrackingModel(model),
             tools=BANK_TOOL_SPECS,
-            retriever=retriever,
+            retriever=wrapped_retriever,
             limits=limits if limits is not None else CaseLimits(),
         )
+
+    def _emit_turn_trace(
+        self,
+        *,
+        trace_id: str,
+        case_id: str,
+        conversation_id: str,
+        model_name: str,
+        search_latency_ms: float,
+        model_calls: int,
+        gate_verdict: str | None,
+        reason_code: str | None,
+        cost_microusd: int,
+        total_latency_ms: float,
+        handover: bool,
+        content: str,
+        spans: list[dict[str, Any]],
+        known_names: Sequence[str],
+        known_emails: Sequence[str],
+    ) -> None:
+        if self._tracer is None:
+            return
+        try:
+            masked_preview = mask_pii_text(
+                content[:_MAX_TRACE_PREVIEW_CHARS],
+                known_names=known_names,
+                known_emails=known_emails,
+            )
+            all_spans: list[dict[str, Any]] = [
+                {"name": "customer_message", "preview": masked_preview},
+                *spans,
+            ]
+            record = CaseTraceRecord(
+                trace_id=trace_id,
+                case_id=case_id,
+                conversation_id=conversation_id,
+                model=model_name,
+                prompt_version=self._prompt_version,
+                search_latency_ms=round(max(0.0, search_latency_ms), 3),
+                model_calls=max(0, model_calls),
+                gate_verdict=gate_verdict,
+                reason_code=reason_code,
+                cost_microusd=max(0, cost_microusd),
+                total_latency_ms=round(max(0.0, total_latency_ms), 3),
+                handover=handover,
+                spans=all_spans,
+            )
+            self._tracer.record_case_turn(
+                record,
+                known_names=known_names,
+                known_emails=known_emails,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Trace emit failed trace_id=%s error_type=%s",
+                trace_id,
+                type(exc).__name__,
+            )
 
     @property
     def agent_version(self) -> str:
@@ -755,13 +989,18 @@ class ProductionTurnOrchestrator:
         now: datetime | None = None,
     ) -> TurnResult:
         """Process a customer message through the shared core and emit SSE TurnEvents."""
-        _ = trace_id
+        turn_started = time.perf_counter()
         ts = _now_utc(now)
         conversation = self._load_owned_conversation(
             session,
             conversation_id=conversation_id,
             customer_id=authenticated_customer_id,
         )
+        known_names: tuple[str, ...] = ()
+        known_emails: tuple[str, ...] = ()
+        if self._tracer is not None:
+            known_names, known_emails = _load_pii_hints(session, authenticated_customer_id)
+
         append_message(
             session,
             conversation_id=conversation.id,
@@ -781,29 +1020,58 @@ class ProductionTurnOrchestrator:
                 content=notice,
                 now=ts,
             )
-            return TurnResult(
-                events=[
-                    TurnEvent(event="delta", data={"text": notice}),
-                    TurnEvent(
-                        event="handover",
-                        data={
-                            "case_id": conversation.case_id,
-                            "reason_code": "already_handed_over",
-                            "message": notice,
-                        },
-                    ),
-                    TurnEvent(
-                        event="done",
-                        data={"conversation_id": conversation.id, "status": "handed_over"},
-                    ),
+            events = [
+                TurnEvent(event="delta", data={"text": notice}),
+                TurnEvent(
+                    event="handover",
+                    data={
+                        "case_id": conversation.case_id,
+                        "reason_code": "already_handed_over",
+                        "message": notice,
+                    },
+                ),
+                TurnEvent(
+                    event="done",
+                    data={"conversation_id": conversation.id, "status": "handed_over"},
+                ),
+            ]
+            self._emit_turn_trace(
+                trace_id=trace_id,
+                case_id=conversation.case_id,
+                conversation_id=conversation.id,
+                model_name="none",
+                search_latency_ms=0.0,
+                model_calls=0,
+                gate_verdict="needs_human",
+                reason_code="already_handed_over",
+                cost_microusd=0,
+                total_latency_ms=(time.perf_counter() - turn_started) * 1000.0,
+                handover=True,
+                content=content,
+                spans=[
+                    {
+                        "name": "turn_outcome",
+                        "gate_verdict": "needs_human",
+                        "reason_code": "already_handed_over",
+                        "handover": True,
+                    }
                 ],
-                spend_microusd=0,
+                known_names=known_names,
+                known_emails=known_emails,
             )
+            return TurnResult(events=events, spend_microusd=0)
 
         case_state = CaseState.model_validate(conversation.state_json)
         current_event: UserMessageEvent | ToolResultEvent = UserMessageEvent(text=content)
-        spend_acc = _SpendAccumulator()
-        spend_token = _TURN_SPEND_ACCUMULATOR.set(spend_acc)
+        telemetry = _TurnTelemetryAccumulator()
+        telemetry_token = _TURN_TELEMETRY.set(telemetry)
+        spans: list[dict[str, Any]] = []
+        result_events: list[TurnEvent] = []
+        gate_verdict: str | None = None
+        reason_code: str | None = None
+        handover = False
+        fallback_model_name = "unknown"
+
         try:
             for _ in range(_MAX_READ_TOOL_STEPS + 1):
                 decision: Decision
@@ -824,22 +1092,20 @@ class ProductionTurnOrchestrator:
                         evidence_ids=decision.evidence_ids,
                         now=ts,
                     )
-                    return TurnResult(
-                        events=[
-                            TurnEvent(event="delta", data={"text": decision.message}),
-                            TurnEvent(
-                                event="done",
-                                data={
-                                    "conversation_id": conversation.id,
-                                    "status": conversation.status,
-                                },
-                            ),
-                        ],
-                        spend_microusd=spend_acc.total_microusd,
-                    )
+                    result_events = [
+                        TurnEvent(event="delta", data={"text": decision.message}),
+                        TurnEvent(
+                            event="done",
+                            data={
+                                "conversation_id": conversation.id,
+                                "status": conversation.status,
+                            },
+                        ),
+                    ]
+                    break
 
                 if isinstance(decision, HandoverDecision):
-                    events = _record_handover(
+                    result_events = _record_handover(
                         session,
                         conversation=conversation,
                         case_state=case_state,
@@ -851,10 +1117,7 @@ class ProductionTurnOrchestrator:
                         proposal=None,
                         ts=ts,
                     )
-                    return TurnResult(
-                        events=events,
-                        spend_microusd=spend_acc.total_microusd,
-                    )
+                    break
 
                 policy = DEFAULT_ACTION_POLICIES.get(decision.tool_name)
                 if policy is not None and not policy.is_write:
@@ -863,9 +1126,15 @@ class ProductionTurnOrchestrator:
                         authenticated_customer_id=authenticated_customer_id,
                         decision=decision,
                     )
+                    spans.append(
+                        {
+                            "name": f"read_tool:{decision.tool_name}",
+                            "ok": current_event.ok,
+                        }
+                    )
                     continue
 
-                events = self._handle_write_proposal(
+                result_events = self._handle_write_proposal(
                     session,
                     conversation=conversation,
                     case_state=case_state,
@@ -874,33 +1143,82 @@ class ProductionTurnOrchestrator:
                     idempotency_key=idempotency_key,
                     ts=ts,
                 )
-                return TurnResult(
-                    events=events,
-                    spend_microusd=spend_acc.total_microusd,
+                break
+            else:
+                fallback_message = (
+                    "I could not complete this automatically and am passing your request "
+                    "to a specialist."
+                )
+                result_events = _record_handover(
+                    session,
+                    conversation=conversation,
+                    case_state=case_state,
+                    customer_id=authenticated_customer_id,
+                    reason_code="read_loop_limit_exceeded",
+                    customer_message=fallback_message,
+                    evidence_ids=list(case_state.evidence_ids),
+                    gate_decision=None,
+                    proposal=None,
+                    ts=ts,
                 )
 
-            fallback_message = (
-                "I could not complete this automatically and am passing your request "
-                "to a specialist."
+            handover, gate_verdict, reason_code = _extract_outcome_trace_fields(result_events)
+            spans.append(
+                {
+                    "name": "turn_outcome",
+                    "gate_verdict": gate_verdict,
+                    "reason_code": reason_code,
+                    "handover": handover,
+                }
             )
-            events = _record_handover(
+        except _ModelUnavailableError as exc:
+            logger.warning(
+                "Model unavailable during turn trace_id=%s error_type=%s",
+                trace_id,
+                exc.error_type,
+            )
+            result_events = _record_model_unavailable_handover(
                 session,
                 conversation=conversation,
                 case_state=case_state,
                 customer_id=authenticated_customer_id,
-                reason_code="read_loop_limit_exceeded",
-                customer_message=fallback_message,
-                evidence_ids=list(case_state.evidence_ids),
-                gate_decision=None,
-                proposal=None,
                 ts=ts,
             )
-            return TurnResult(
-                events=events,
-                spend_microusd=spend_acc.total_microusd,
+            handover = True
+            gate_verdict = "needs_human"
+            reason_code = "model_unavailable"
+            fallback_model_name = "unavailable"
+            spans.append(
+                {
+                    "name": "model_unavailable",
+                    "error_type": exc.error_type,
+                    "gate_verdict": gate_verdict,
+                    "reason_code": reason_code,
+                    "handover": True,
+                }
             )
         finally:
-            _TURN_SPEND_ACCUMULATOR.reset(spend_token)
+            _TURN_TELEMETRY.reset(telemetry_token)
+
+        spend_microusd, model_calls, model_name, search_latency_ms = telemetry.snapshot()
+        self._emit_turn_trace(
+            trace_id=trace_id,
+            case_id=conversation.case_id,
+            conversation_id=conversation.id,
+            model_name=model_name or fallback_model_name,
+            search_latency_ms=search_latency_ms,
+            model_calls=model_calls,
+            gate_verdict=gate_verdict,
+            reason_code=reason_code,
+            cost_microusd=spend_microusd,
+            total_latency_ms=(time.perf_counter() - turn_started) * 1000.0,
+            handover=handover,
+            content=content,
+            spans=spans,
+            known_names=known_names,
+            known_emails=known_emails,
+        )
+        return TurnResult(events=result_events, spend_microusd=spend_microusd)
 
     def handle_confirmation_answer(
         self,
