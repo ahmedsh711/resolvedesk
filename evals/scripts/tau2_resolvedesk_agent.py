@@ -66,11 +66,19 @@ DEFAULT_EVAL_MAX_SECONDS = 300.0
 DEFAULT_HANDOVER_MESSAGE = "A human specialist will assist you shortly."
 KB_TOOL_NAMES: frozenset[str] = frozenset({"kb_search", "grep"})
 MAX_KB_EVIDENCE_PER_MESSAGE = 6
+MAX_KB_TITLE_CHARS = 160
+MAX_SUMMARY_TITLE_CHARS = 80
 _RETRY_BUFFER_SECONDS = 2.0
 _FALLBACK_BACKOFFS: tuple[float, ...] = (15.0, 30.0, 60.0, 60.0, 60.0, 60.0)
 _NETWORK_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 10.0, 20.0)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_KB_NUMBERED_DOC_RE = re.compile(r"(?m)^\d+\.\s+[^\n]+\r?\n[ \t]+ID:\s*\S+")
+_KB_NUMBERED_TITLE_RE = re.compile(r"^\d+\.\s+(.*)$")
+_KB_NUMBERED_ID_RE = re.compile(r"(?im)^[ \t]*ID:\s*(\S+)")
+_KB_NUMBERED_SCORE_RE = re.compile(r"(?im)^[ \t]*Score:\s*([+-]?\d+(?:\.\d+)?)")
+_KB_NUMBERED_CONTENT_RE = re.compile(r"(?im)^[ \t]*Content:[ \t]*")
+_KB_NUMBERED_HEADER_LINE_RE = re.compile(r"(?i)^[ \t]*(?:ID|Score):\s*.*$")
 _KB_DOC_SEP_RE = re.compile(r"(?m)^(?:={3,}|-{3,})\s*$")
 _KB_HEADER_SPLIT_RE = re.compile(
     r"(?m)^(?=#{2,3}\s+|doc(?:ument)?\s+id\s*:)", re.IGNORECASE
@@ -404,7 +412,76 @@ def _split_kb_text_blocks(raw_content: str) -> list[str]:
     return blocks
 
 
+def _extract_numbered_kb_candidates(
+    raw_content: str, tool_key: str
+) -> list[EvidenceSnippet] | None:
+    matches = list(_KB_NUMBERED_DOC_RE.finditer(raw_content))
+    if not matches:
+        return None
+
+    starts = [m.start() for m in matches]
+    blocks = [
+        raw_content[start : starts[idx + 1] if idx + 1 < len(starts) else len(raw_content)].strip()
+        for idx, start in enumerate(starts)
+    ]
+
+    candidates: list[EvidenceSnippet] = []
+    for idx, block in enumerate(blocks):
+        lines = block.splitlines()
+        if not lines:
+            continue
+
+        title_match = _KB_NUMBERED_TITLE_RE.match(lines[0])
+        raw_title = title_match.group(1).strip() if title_match else ""
+        title = raw_title[:MAX_KB_TITLE_CHARS].strip() or "Policy Document"
+
+        header_lines = [lines[0]]
+        body_start = 1
+        while body_start < len(lines) and _KB_NUMBERED_HEADER_LINE_RE.match(lines[body_start]):
+            header_lines.append(lines[body_start])
+            body_start += 1
+
+        header_section = "\n".join(header_lines)
+        body_lines = lines[body_start:]
+        if body_lines:
+            content_match = _KB_NUMBERED_CONTENT_RE.match(body_lines[0])
+            if content_match:
+                first_body_line = body_lines[0][content_match.end() :]
+                body_lines = [first_body_line, *body_lines[1:]]
+        body = "\n".join(body_lines).strip()
+
+        id_match = _KB_NUMBERED_ID_RE.search(header_section)
+        score_match = _KB_NUMBERED_SCORE_RE.search(header_section)
+
+        excerpt_source = body or title
+        excerpt = excerpt_source[:MAX_EVIDENCE_EXCERPT_CHARS].strip()
+        if not excerpt:
+            continue
+
+        digest = _short_digest(excerpt)
+        doc_id = id_match.group(1).strip() if id_match else f"{tool_key}_{digest}"
+        fallback_score = round(1.0 / (idx + 1), 4)
+        score = _parse_score(
+            score_match.group(1) if score_match else None,
+            fallback=fallback_score,
+        )
+        candidates.append(
+            EvidenceSnippet(
+                chunk_id=f"{doc_id}#{digest}",
+                doc_id=doc_id,
+                title=title,
+                excerpt=excerpt,
+                score=score,
+            )
+        )
+    return candidates
+
+
 def _extract_text_kb_candidates(raw_content: str, tool_key: str) -> list[EvidenceSnippet]:
+    numbered = _extract_numbered_kb_candidates(raw_content, tool_key)
+    if numbered is not None:
+        return numbered
+
     blocks = _split_kb_text_blocks(raw_content)
     candidates: list[EvidenceSnippet] = []
     for idx, block in enumerate(blocks):
@@ -519,7 +596,7 @@ def extract_kb_evidence_from_tool_message(
 
     kb_label = ",".join(kb_labels) if kb_labels else "KB_search"
     if snippets:
-        titles = ", ".join(s.title[:60] for s in snippets)
+        titles = ", ".join(s.title[:MAX_SUMMARY_TITLE_CHARS] for s in snippets)
         summary = f"{kb_label} returned {len(snippets)} passages: {titles}"
     elif empty_kb_notes:
         summary = f"{kb_label} returned 0 passages: {empty_kb_notes[0]}"
