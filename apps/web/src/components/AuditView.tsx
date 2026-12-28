@@ -28,7 +28,7 @@ export function AuditView() {
   >(null);
 
   const requestGenRef = useRef(0);
-  const canAccess = session && (session.role === "manager" || session.role === "staff");
+  const canAccess = session !== null && session.role === "manager";
 
   useEffect(() => {
     return () => {
@@ -43,7 +43,18 @@ export function AuditView() {
 
   const loadAudit = useCallback(
     async (caseId: string, cursor: string | null, append: boolean) => {
-      if (!session || (session.role !== "manager" && session.role !== "staff")) return;
+      const normalizedCaseId = caseId.trim();
+      if (!session || session.role !== "manager") return;
+      if (!normalizedCaseId) {
+        requestGenRef.current += 1;
+        setRecords([]);
+        setNextCursor(null);
+        setExpandedIds({});
+        setError(null);
+        setLoading(false);
+        setLoadingMore(false);
+        return;
+      }
       const gen = requestGenRef.current + 1;
       requestGenRef.current = gen;
       if (append) {
@@ -56,7 +67,7 @@ export function AuditView() {
       setError(null);
       try {
         const res = await listAuditRecords(session.access_token, {
-          caseId: caseId || undefined,
+          caseId: normalizedCaseId,
           limit: 50,
           cursor,
         });
@@ -125,8 +136,8 @@ export function AuditView() {
     return (
       <AuthGatePanel
         title="Manager Audit Trail"
-        description="Inspect every proposed write action, automated policy check, risk rating, and execution result. Sign in with a manager or staff account to view audit records."
-        requiredRoles={["manager", "staff"]}
+        description="Inspect every proposed write action, automated policy check, risk rating, and execution result. Sign in with a manager account to view audit records."
+        requiredRoles={["manager"]}
       />
     );
   }
@@ -142,7 +153,7 @@ export function AuditView() {
         </div>
         <button
           type="button"
-          disabled={loading}
+          disabled={loading || !appliedCaseId.trim()}
           onClick={() => void loadAudit(appliedCaseId, null, false)}
           className="self-start rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 disabled:opacity-50 sm:self-auto"
         >
@@ -163,7 +174,7 @@ export function AuditView() {
             type="text"
             value={queryInput}
             onChange={(e) => setQueryInput(e.target.value)}
-            placeholder="e.g. case_123abc (leave blank for recent actions)"
+            placeholder="Enter a case ID"
             className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
           />
         </div>
@@ -194,13 +205,18 @@ export function AuditView() {
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-slate-800" />
             Loading audit records…
           </div>
+        ) : !appliedCaseId.trim() ? (
+          <div className="px-6 py-16 text-center">
+            <p className="text-base font-semibold text-slate-900">Enter a case ID</p>
+            <p className="mt-1 text-sm text-slate-500">
+              Enter a case ID to view its action gate audit trail.
+            </p>
+          </div>
         ) : records.length === 0 ? (
           <div className="px-6 py-16 text-center">
             <p className="text-base font-semibold text-slate-900">No audit records found</p>
             <p className="mt-1 text-sm text-slate-500">
-              {appliedCaseId
-                ? `No proposed actions matched case ID "${appliedCaseId}".`
-                : "Proposed actions evaluated by the action gate will appear here."}
+              {`No proposed actions matched case ID "${appliedCaseId}".`}
             </p>
           </div>
         ) : (
@@ -323,11 +339,11 @@ export function AuditView() {
 
                               <div className="space-y-2">
                                 <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-                                  Gate Checks ({record.checks_json?.length ?? 0})
+                                  Gate Checks ({record.checks?.length ?? 0})
                                 </h3>
-                                {record.checks_json && record.checks_json.length > 0 ? (
+                                {record.checks && record.checks.length > 0 ? (
                                   <ul className="space-y-1.5">
-                                    {record.checks_json.map((check, idx) => {
+                                    {record.checks.map((check, idx) => {
                                       const name =
                                         (typeof check.name === "string" && check.name) ||
                                         (typeof check.check === "string" && check.check) ||

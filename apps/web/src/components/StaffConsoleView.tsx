@@ -290,6 +290,7 @@ export function StaffConsoleView() {
 
                   <Link
                     href={`/audit/?case_id=${encodeURIComponent(item.case_id)}`}
+                    prefetch={false}
                     className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-slate-400 hover:text-slate-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
                   >
                     View case audit

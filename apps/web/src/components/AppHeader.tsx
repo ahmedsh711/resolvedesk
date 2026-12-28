@@ -30,6 +30,7 @@ export function AppHeader() {
         <div className="flex flex-wrap items-center gap-4 sm:gap-6">
           <Link
             href="/"
+            prefetch={false}
             className="flex items-center gap-2.5 text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 rounded-lg"
           >
             <span
@@ -55,6 +56,7 @@ export function AppHeader() {
                 <Link
                   key={item.href}
                   href={item.href}
+                  prefetch={false}
                   aria-current={active ? "page" : undefined}
                   className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 ${
                     active

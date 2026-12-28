@@ -149,7 +149,7 @@ export interface AuditRecord {
   risk_level: "low" | "medium" | "high" | string;
   gate_result: "allow" | "block" | "needs_human" | string;
   reason_code: string;
-  checks_json: AuditCheck[];
+  checks: AuditCheck[];
   idempotency_key: string;
   execution_status: "not_executed" | "executed" | "failed" | string;
   created_at: string;
