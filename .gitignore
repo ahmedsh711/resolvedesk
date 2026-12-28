@@ -31,3 +31,10 @@ logs/
 # Evaluation benchmark data & raw outputs
 evals/.vendor/
 evals/results/raw/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example

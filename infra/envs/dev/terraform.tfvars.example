@@ -1,0 +1,14 @@
+aws_region              = "us-east-1"
+site_bucket_name         = "resolvedesk-dev-site-replace-me"
+policy_bucket_name       = "resolvedesk-dev-policies-replace-me"
+api_image_uri            = "000000000000.dkr.ecr.us-east-1.amazonaws.com/resolvedesk-dev-api@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+ingestion_image_uri      = "000000000000.dkr.ecr.us-east-1.amazonaws.com/resolvedesk-dev-ingestion@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+database_url_param_name  = "/resolvedesk/dev/database_url"
+model_mode               = "demo"
+extra_cors_origins       = ["http://localhost:3000"]
+extra_callback_urls      = ["http://localhost:3000/"]
+max_daily_requests       = 500
+max_daily_spend_microusd = 500000
+enable_bedrock           = false
+mfa_configuration        = "OFF"
+alert_email              = ""
