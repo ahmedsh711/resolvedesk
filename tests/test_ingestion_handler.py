@@ -20,21 +20,47 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 
 
+class _TrackingBody:
+    def __init__(self, data: bytes, *, read_error: Exception | None = None) -> None:
+        self._stream = io.BytesIO(data)
+        self._read_error = read_error
+        self.closed = False
+
+    def read(self) -> bytes:
+        if self._read_error is not None:
+            raise self._read_error
+        return self._stream.read()
+
+    def close(self) -> None:
+        self.closed = True
+        self._stream.close()
+
+
 class _FakeS3Client:
     def __init__(
         self,
         objects: Mapping[tuple[str, str], bytes | str | Exception],
+        *,
+        body_errors: Mapping[tuple[str, str], Exception] | None = None,
     ) -> None:
         self._objects = dict(objects)
+        self._body_errors = dict(body_errors or {})
         self.calls: list[tuple[str, str]] = []
+        self.bodies: list[_TrackingBody] = []
 
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         self.calls.append((Bucket, Key))
+        if (Bucket, Key) in self._body_errors:
+            body = _TrackingBody(b"", read_error=self._body_errors[(Bucket, Key)])
+            self.bodies.append(body)
+            return {"Body": body}
         entry = self._objects[(Bucket, Key)]
         if isinstance(entry, Exception):
             raise entry
         raw = entry.encode("utf-8") if isinstance(entry, str) else entry
-        return {"Body": io.BytesIO(raw)}
+        body = _TrackingBody(raw)
+        self.bodies.append(body)
+        return {"Body": body}
 
 
 class _FakeEmbedder:
@@ -147,6 +173,8 @@ def test_single_and_multi_doc_ingestion_and_idempotent_replay(
 
     assert result == {"batchItemFailures": []}
     assert "boto3" not in sys.modules
+    assert len(s3_client.bodies) == 2
+    assert all(body.closed for body in s3_client.bodies)
     assert len(embedder.calls) == 2
     assert len(embedder.calls[0]) >= 2
 
@@ -466,3 +494,45 @@ def test_lambda_handler_reads_env_and_disables_embedder_when_requested(
     assert len(chunks) == 1
     assert chunks[0].embedding is None
     assert chunks[0].embedding_model is None
+    assert len(fake_s3.bodies) == 1
+    assert fake_s3.bodies[0].closed
+
+
+def test_s3_body_is_closed_when_read_raises(
+    session_factory: sessionmaker[Session],
+) -> None:
+    bucket = "resolvedesk-policies"
+    s3_client = _FakeS3Client(
+        {},
+        body_errors={(bucket, "policies/broken.json"): OSError("stream reset")},
+    )
+    event = {
+        "Records": [
+            _make_sqs_record("msg-read-err", _make_s3_notification(bucket, "policies/broken.json"))
+        ]
+    }
+
+    result = handle_sqs_event(
+        event,
+        session_factory=session_factory,
+        s3_client=s3_client,
+        expected_bucket=bucket,
+    )
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "msg-read-err"}]}
+    assert len(s3_client.bodies) == 1
+    assert s3_client.bodies[0].closed
+
+
+@pytest.mark.parametrize("bucket_env", [None, "", "   "])
+def test_lambda_handler_fails_closed_when_policy_bucket_missing_or_blank(
+    monkeypatch: pytest.MonkeyPatch,
+    bucket_env: str | None,
+) -> None:
+    if bucket_env is None:
+        monkeypatch.delenv("POLICY_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("POLICY_BUCKET_NAME", bucket_env)
+
+    with pytest.raises(RuntimeError, match="POLICY_BUCKET_NAME must be configured"):
+        lambda_handler({"Records": []}, None)

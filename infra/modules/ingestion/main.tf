@@ -241,6 +241,7 @@ resource "aws_lambda_function" "ingestion" {
     variables = {
       POLICY_BUCKET_NAME      = aws_s3_bucket.policies.id
       DATABASE_URL_PARAM_NAME = var.database_url_param_name
+      FASTEMBED_CACHE_PATH    = "/tmp/fastembed_cache"
     }
   }
 

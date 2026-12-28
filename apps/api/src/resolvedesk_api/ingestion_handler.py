@@ -45,7 +45,12 @@ def _read_s3_object_text(response: Mapping[str, Any]) -> str:
     body = response.get("Body")
     if body is None:
         raise ValueError("S3 get_object response is missing 'Body'")
-    raw = body.read() if callable(getattr(body, "read", None)) else body
+    close = getattr(body, "close", None)
+    try:
+        raw = body.read() if callable(getattr(body, "read", None)) else body
+    finally:
+        if callable(close):
+            close()
     if isinstance(raw, bytes | bytearray):
         return raw.decode("utf-8")
     if isinstance(raw, str):
@@ -237,8 +242,10 @@ def lambda_handler(
 ) -> dict[str, list[dict[str, str]]]:
     """AWS Lambda entrypoint for SQS policy ingestion."""
     del context
+    expected_bucket = os.environ.get("POLICY_BUCKET_NAME", "").strip()
+    if not expected_bucket:
+        raise RuntimeError("POLICY_BUCKET_NAME must be configured for policy ingestion")
     database_url = resolve_database_url()
-    expected_bucket = os.environ.get("POLICY_BUCKET_NAME", "").strip() or None
     embedder = _build_embedder_from_env()
     engine = _build_engine(database_url)
     try:
