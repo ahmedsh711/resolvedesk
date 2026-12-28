@@ -1,11 +1,11 @@
 output "ecr_repository_url" {
   description = "ECR repository URL for the API container image."
-  value       = aws_ecr_repository.api.repository_url
+  value       = try(aws_ecr_repository.api[0].repository_url, "")
 }
 
 output "ecr_repository_arn" {
   description = "ECR repository ARN for the API container image."
-  value       = aws_ecr_repository.api.arn
+  value       = try(aws_ecr_repository.api[0].arn, "")
 }
 
 output "function_name" {

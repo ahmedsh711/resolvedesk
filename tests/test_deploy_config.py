@@ -124,6 +124,15 @@ def test_deploy_job_dag_and_image_promotion() -> None:
         assert "TF_VAR_site_bucket_name" in serialized
         assert "TF_VAR_policy_bucket_name" in serialized
         assert "TF_VAR_ingestion_image_uri" in serialized
+        assert "TF_VAR_alert_email" in serialized
+        assert "vars.ALERT_EMAIL" in serialized
+        assert 'export TF_VAR_ingestion_image_uri="${IMAGE_URI}"' in script
+
+    plan_serialized = yaml.safe_dump(jobs["terraform-plan"])
+    plan_script = _job_text(jobs["terraform-plan"])
+    assert "TF_VAR_alert_email" in plan_serialized
+    assert "vars.ALERT_EMAIL" in plan_serialized
+    assert 'export TF_VAR_ingestion_image_uri="${PLAN_IMAGE_URI}"' in plan_script
 
     deploy_text = DEPLOY_WORKFLOW.read_text(encoding="utf-8")
     assert "TF_VAR_image_uri" not in deploy_text
@@ -221,9 +230,20 @@ def test_infra_hcl_invariants_when_present() -> None:
     bootstrap_dir = REPO_ROOT / "infra" / "bootstrap" / "oidc-and-state"
     bootstrap_tf = (bootstrap_dir / "main.tf").read_text(encoding="utf-8")
     bootstrap_vars = (bootstrap_dir / "variables.tf").read_text(encoding="utf-8")
+    bootstrap_outputs = (bootstrap_dir / "outputs.tf").read_text(encoding="utf-8")
     assert "ahmedsh711/resolvedesk" in bootstrap_vars
     assert "var.github_repository" in bootstrap_tf
     assert "use_lockfile" in bootstrap_tf
+    assert 'resource "aws_ecr_repository" "api"' in bootstrap_tf
+    assert 'image_tag_mutability = "IMMUTABLE"' in bootstrap_tf
+    assert 'variable "ecr_repository_name"' in bootstrap_vars
+    assert 'output "ecr_repository_name"' in bootstrap_outputs
+    assert 'output "ecr_repository_url"' in bootstrap_outputs
+
+    dev_main_tf = (REPO_ROOT / "infra" / "envs" / "dev" / "main.tf").read_text(encoding="utf-8")
+    prod_main_tf = (REPO_ROOT / "infra" / "envs" / "prod" / "main.tf").read_text(encoding="utf-8")
+    assert re.search(r"\bcreate_ecr_repository\s*=\s*false\b", dev_main_tf)
+    assert re.search(r"\bcreate_ecr_repository\s*=\s*false\b", prod_main_tf)
 
     dev_vars_tf = (REPO_ROOT / "infra" / "envs" / "dev" / "variables.tf").read_text(
         encoding="utf-8"

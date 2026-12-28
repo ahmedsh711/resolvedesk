@@ -37,6 +37,7 @@ module "api" {
   database_url_param_name  = var.database_url_param_name
   enable_bedrock           = var.enable_bedrock
   bedrock_model_arns       = var.bedrock_model_arns
+  create_ecr_repository    = false
 }
 
 module "ingestion" {

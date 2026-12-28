@@ -90,3 +90,9 @@ variable "log_retention_days" {
   type        = number
   default     = 14
 }
+
+variable "create_ecr_repository" {
+  description = "Create a per-environment ECR repository when true; set false when sharing the bootstrap repository."
+  type        = bool
+  default     = true
+}
