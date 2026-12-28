@@ -128,7 +128,10 @@ def test_deploy_job_dag_and_image_promotion() -> None:
         assert "vars.ALERT_EMAIL" in serialized
         assert 'export TF_VAR_ingestion_image_uri="${IMAGE_URI}"' in script
 
+    plan_serialized = yaml.safe_dump(jobs["terraform-plan"])
     plan_script = _job_text(jobs["terraform-plan"])
+    assert "TF_VAR_alert_email" in plan_serialized
+    assert "vars.ALERT_EMAIL" in plan_serialized
     assert 'export TF_VAR_ingestion_image_uri="${PLAN_IMAGE_URI}"' in plan_script
 
     deploy_text = DEPLOY_WORKFLOW.read_text(encoding="utf-8")

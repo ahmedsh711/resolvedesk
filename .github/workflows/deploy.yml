@@ -71,6 +71,7 @@ jobs:
           PROD_SITE_BUCKET_NAME: ${{ vars.PROD_SITE_BUCKET_NAME }}
           PROD_POLICY_BUCKET_NAME: ${{ vars.PROD_POLICY_BUCKET_NAME }}
           PROD_INGESTION_IMAGE_URI: ${{ vars.PROD_INGESTION_IMAGE_URI }}
+          TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
         run: |
           set -euo pipefail
           if [ -z "${TF_STATE_BUCKET}" ]; then
