@@ -1,7 +1,7 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { AuthGatePanel } from "./AuthGatePanel";
 import { useAuth } from "./AuthProvider";
@@ -27,7 +27,14 @@ export function AuditView() {
     ApiClientError | { message: string; code?: string; traceId?: string } | null
   >(null);
 
+  const requestGenRef = useRef(0);
   const canAccess = session && (session.role === "manager" || session.role === "staff");
+
+  useEffect(() => {
+    return () => {
+      requestGenRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     setQueryInput(initialCaseId);
@@ -37,9 +44,13 @@ export function AuditView() {
   const loadAudit = useCallback(
     async (caseId: string, cursor: string | null, append: boolean) => {
       if (!session || (session.role !== "manager" && session.role !== "staff")) return;
+      const gen = requestGenRef.current + 1;
+      requestGenRef.current = gen;
       if (append) {
         setLoadingMore(true);
       } else {
+        setRecords([]);
+        setNextCursor(null);
         setLoading(true);
       }
       setError(null);
@@ -49,9 +60,11 @@ export function AuditView() {
           limit: 50,
           cursor,
         });
+        if (requestGenRef.current !== gen) return;
         setRecords((prev) => (append ? [...prev, ...res.items] : res.items));
         setNextCursor(res.next_cursor ?? null);
       } catch (err) {
+        if (requestGenRef.current !== gen) return;
         if (err instanceof ApiClientError) {
           setError(err);
         } else {
@@ -62,15 +75,27 @@ export function AuditView() {
           });
         }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (requestGenRef.current === gen) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [session],
   );
 
   useEffect(() => {
-    if (!ready || !canAccess) return;
+    if (!ready) return;
+    if (!canAccess) {
+      requestGenRef.current += 1;
+      setRecords([]);
+      setNextCursor(null);
+      setExpandedIds({});
+      setError(null);
+      setLoading(false);
+      setLoadingMore(false);
+      return;
+    }
     void loadAudit(appliedCaseId, null, false);
   }, [ready, canAccess, appliedCaseId, loadAudit]);
 
@@ -371,7 +396,7 @@ export function AuditView() {
         <div className="flex justify-center">
           <button
             type="button"
-            disabled={loadingMore}
+            disabled={loading || loadingMore}
             onClick={() => void loadAudit(appliedCaseId, nextCursor, true)}
             className="rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 disabled:opacity-50"
           >

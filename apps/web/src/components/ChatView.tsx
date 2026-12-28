@@ -18,6 +18,7 @@ import {
   ApiClientError,
   createConversation,
   getConversation,
+  isAbortError,
   sendMessageStream,
   submitConfirmation,
 } from "@/lib/api";
@@ -83,12 +84,40 @@ export function ChatView() {
   const [initializing, setInitializing] = useState(false);
   const [sending, setSending] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [submittingAnswer, setSubmittingAnswer] = useState<ConfirmationAnswer | null>(null);
   const [error, setError] = useState<ApiClientError | { message: string; code?: string; traceId?: string } | null>(
     null,
   );
 
   const activeCustomerRef = useRef<string | null>(null);
+  const requestGenRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef(false);
+  const confirmingRef = useRef(false);
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  const abortInFlight = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
+  const nextRequestContext = useCallback(() => {
+    abortInFlight();
+    const gen = requestGenRef.current + 1;
+    requestGenRef.current = gen;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    return { gen, signal: controller.signal };
+  }, [abortInFlight]);
+
+  useEffect(() => {
+    return () => {
+      requestGenRef.current += 1;
+      abortInFlight();
+    };
+  }, [abortInFlight]);
 
   const scrollToBottom = useCallback(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -99,6 +128,12 @@ export function ChatView() {
   }, [messages, pendingConfirmation, executedNotice, blockedNotice, handoverNotice, sending, scrollToBottom]);
 
   const resetViewState = useCallback(() => {
+    sendingRef.current = false;
+    confirmingRef.current = false;
+    setSending(false);
+    setConfirming(false);
+    setSubmittingAnswer(null);
+    setInput("");
     setConversationId(null);
     setCaseId(null);
     setStatus("open");
@@ -113,10 +148,12 @@ export function ChatView() {
 
   const startNewConversation = useCallback(
     async (token: string, customerId: string | null) => {
+      const { gen, signal } = nextRequestContext();
       setInitializing(true);
       resetViewState();
       try {
-        const created = await createConversation(token);
+        const created = await createConversation(token, undefined, signal);
+        if (requestGenRef.current !== gen) return;
         setConversationId(created.id);
         setCaseId(created.case_id);
         setStatus(created.status);
@@ -128,6 +165,7 @@ export function ChatView() {
           }
         }
       } catch (err) {
+        if (isAbortError(err) || requestGenRef.current !== gen) return;
         if (err instanceof ApiClientError) {
           setError(err);
         } else {
@@ -138,23 +176,30 @@ export function ChatView() {
           });
         }
       } finally {
-        setInitializing(false);
+        if (requestGenRef.current === gen) {
+          setInitializing(false);
+        }
       }
     },
-    [resetViewState],
+    [nextRequestContext, resetViewState],
   );
 
   const loadExistingConversation = useCallback(
     async (token: string, convId: string, customerId: string | null) => {
+      const { gen, signal } = nextRequestContext();
       setInitializing(true);
-      setError(null);
+      resetViewState();
       try {
-        const detail = await getConversation(token, convId);
+        const detail = await getConversation(token, convId, signal);
+        if (requestGenRef.current !== gen) return;
         setConversationId(detail.id);
         setCaseId(detail.case_id);
         setStatus(detail.status);
         setMessages(detail.messages ?? []);
         setPendingConfirmation(detail.pending_confirmation ?? null);
+        setExecutedNotice(null);
+        setBlockedNotice(null);
+        setLastTraceId(null);
         if (detail.status === "handed_over") {
           setHandoverNotice({
             handover_id: detail.handover_id || "pending-review",
@@ -162,8 +207,11 @@ export function ChatView() {
             message: "A human specialist is reviewing your case.",
             evidence_ids: [],
           });
+        } else {
+          setHandoverNotice(null);
         }
       } catch (err) {
+        if (isAbortError(err) || requestGenRef.current !== gen) return;
         if (err instanceof ApiClientError && (err.status === 404 || err.status === 403)) {
           if (customerId && typeof window !== "undefined") {
             try {
@@ -185,16 +233,21 @@ export function ChatView() {
           });
         }
       } finally {
-        setInitializing(false);
+        if (requestGenRef.current === gen) {
+          setInitializing(false);
+        }
       }
     },
-    [startNewConversation],
+    [nextRequestContext, resetViewState, startNewConversation],
   );
 
   useEffect(() => {
     if (!ready) return;
     if (!session || session.role !== "customer") {
       activeCustomerRef.current = null;
+      requestGenRef.current += 1;
+      abortInFlight();
+      setInitializing(false);
       resetViewState();
       return;
     }
@@ -202,6 +255,9 @@ export function ChatView() {
     const customerKey = session.customer_id || session.access_token.slice(-12);
     if (activeCustomerRef.current === customerKey) return;
     activeCustomerRef.current = customerKey;
+    requestGenRef.current += 1;
+    abortInFlight();
+    resetViewState();
 
     let savedConvId: string | null = null;
     if (session.customer_id && typeof window !== "undefined") {
@@ -217,18 +273,35 @@ export function ChatView() {
     } else {
       void startNewConversation(session.access_token, session.customer_id);
     }
-  }, [ready, session, loadExistingConversation, startNewConversation, resetViewState]);
+  }, [ready, session, abortInFlight, loadExistingConversation, startNewConversation, resetViewState]);
 
   const sendMessage = useCallback(
     async (rawText: string) => {
       if (!session || session.role !== "customer") return;
       const content = rawText.trim();
-      if (!content || sending || initializing || content.length > MAX_MESSAGE_LENGTH) return;
+      if (
+        !content ||
+        sendingRef.current ||
+        sending ||
+        initializing ||
+        content.length > MAX_MESSAGE_LENGTH
+      ) {
+        return;
+      }
 
-      let targetConversationId = conversationId;
-      if (!targetConversationId) {
-        try {
-          const created = await createConversation(session.access_token);
+      sendingRef.current = true;
+      setSending(true);
+      setError(null);
+      setExecutedNotice(null);
+      setBlockedNotice(null);
+
+      const { gen, signal } = nextRequestContext();
+
+      try {
+        let targetConversationId = conversationId;
+        if (!targetConversationId) {
+          const created = await createConversation(session.access_token, undefined, signal);
+          if (requestGenRef.current !== gen) return;
           targetConversationId = created.id;
           setConversationId(created.id);
           setCaseId(created.case_id);
@@ -240,109 +313,112 @@ export function ChatView() {
               // Ignore.
             }
           }
-        } catch (err) {
-          if (err instanceof ApiClientError) setError(err);
-          return;
         }
-      }
 
-      setError(null);
-      setSending(true);
-      setInput("");
-      setExecutedNotice(null);
-      setBlockedNotice(null);
+        setInput("");
 
-      const optimisticUserMsg: ConversationMessage = {
-        id: `local_user_${Date.now()}`,
-        role: "customer",
-        content,
-        evidence_ids: [],
-        confirmation_id: null,
-        created_at: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, optimisticUserMsg]);
+        const optimisticUserMsg: ConversationMessage = {
+          id: `local_user_${Date.now()}`,
+          role: "customer",
+          content,
+          evidence_ids: [],
+          confirmation_id: null,
+          created_at: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, optimisticUserMsg]);
 
-      const streamMsgId = `local_asst_${Date.now()}`;
-      let createdAssistantBubble = false;
+        const streamMsgId = `local_asst_${Date.now()}`;
+        let createdAssistantBubble = false;
 
-      const appendDelta = (text: string, messageId?: string) => {
-        if (!text) return;
-        const resolvedId = messageId || streamMsgId;
-        setMessages((prev) => {
-          if (!createdAssistantBubble) {
-            createdAssistantBubble = true;
-            return [
-              ...prev,
-              {
-                id: resolvedId,
-                role: "assistant",
-                content: text,
-                evidence_ids: [],
-                confirmation_id: null,
-                created_at: new Date().toISOString(),
-              },
-            ];
-          }
-          return prev.map((msg, idx) =>
-            idx === prev.length - 1 && msg.role === "assistant"
-              ? { ...msg, id: resolvedId, content: msg.content + text }
-              : msg,
-          );
-        });
-      };
+        const appendDelta = (text: string, messageId?: string) => {
+          if (!text || requestGenRef.current !== gen) return;
+          const resolvedId = messageId || streamMsgId;
+          setMessages((prev) => {
+            if (!createdAssistantBubble) {
+              createdAssistantBubble = true;
+              return [
+                ...prev,
+                {
+                  id: resolvedId,
+                  role: "assistant",
+                  content: text,
+                  evidence_ids: [],
+                  confirmation_id: null,
+                  created_at: new Date().toISOString(),
+                },
+              ];
+            }
+            return prev.map((msg, idx) =>
+              idx === prev.length - 1 && msg.role === "assistant"
+                ? { ...msg, id: resolvedId, content: msg.content + text }
+                : msg,
+            );
+          });
+        };
 
-      const attachEvidenceToLastAssistant = (evidenceIds: string[]) => {
-        if (!evidenceIds || evidenceIds.length === 0) return;
-        setMessages((prev) => {
-          const lastIdx = prev.length - 1;
-          if (lastIdx >= 0 && prev[lastIdx].role === "assistant") {
-            const merged = Array.from(new Set([...prev[lastIdx].evidence_ids, ...evidenceIds]));
-            return prev.map((msg, idx) => (idx === lastIdx ? { ...msg, evidence_ids: merged } : msg));
-          }
-          return prev;
-        });
-      };
+        const attachEvidenceToLastAssistant = (evidenceIds: string[]) => {
+          if (!evidenceIds || evidenceIds.length === 0 || requestGenRef.current !== gen) return;
+          setMessages((prev) => {
+            const lastIdx = prev.length - 1;
+            if (lastIdx >= 0 && prev[lastIdx].role === "assistant") {
+              const merged = Array.from(new Set([...prev[lastIdx].evidence_ids, ...evidenceIds]));
+              return prev.map((msg, idx) => (idx === lastIdx ? { ...msg, evidence_ids: merged } : msg));
+            }
+            return prev;
+          });
+        };
 
-      try {
-        await sendMessageStream(session.access_token, targetConversationId, content, {
-          onDelta: (event) => {
-            appendDelta(event.text, event.message_id);
+        await sendMessageStream(
+          session.access_token,
+          targetConversationId,
+          content,
+          {
+            onDelta: (event) => {
+              if (requestGenRef.current !== gen) return;
+              appendDelta(event.text, event.message_id);
+            },
+            onConfirmationRequired: (event) => {
+              if (requestGenRef.current !== gen) return;
+              setPendingConfirmation({
+                confirmation_id: event.confirmation_id,
+                tool: event.tool,
+                arguments: event.arguments,
+                shown_text: event.shown_text,
+                action_hash: event.action_hash,
+                expires_at: event.expires_at,
+                evidence_ids: event.evidence_ids ?? [],
+              });
+              attachEvidenceToLastAssistant(event.evidence_ids ?? []);
+            },
+            onActionBlocked: (event: SseActionBlockedEvent) => {
+              if (requestGenRef.current !== gen) return;
+              setBlockedNotice({
+                reason_code: event.reason_code,
+                message: event.message,
+                proposed_action_id: event.proposed_action_id,
+              });
+            },
+            onHandover: (event: SseHandoverEvent) => {
+              if (requestGenRef.current !== gen) return;
+              setHandoverNotice({
+                handover_id: event.handover_id,
+                reason_code: event.reason_code,
+                message: event.message,
+                evidence_ids: event.evidence_ids ?? [],
+              });
+              setStatus("handed_over");
+              attachEvidenceToLastAssistant(event.evidence_ids ?? []);
+            },
+            onDone: (event) => {
+              if (requestGenRef.current !== gen) return;
+              setStatus(event.status);
+              setLastTraceId(event.trace_id);
+            },
           },
-          onConfirmationRequired: (event) => {
-            setPendingConfirmation({
-              confirmation_id: event.confirmation_id,
-              tool: event.tool,
-              arguments: event.arguments,
-              shown_text: event.shown_text,
-              action_hash: event.action_hash,
-              expires_at: event.expires_at,
-              evidence_ids: event.evidence_ids ?? [],
-            });
-            attachEvidenceToLastAssistant(event.evidence_ids ?? []);
-          },
-          onActionBlocked: (event: SseActionBlockedEvent) => {
-            setBlockedNotice({
-              reason_code: event.reason_code,
-              message: event.message,
-              proposed_action_id: event.proposed_action_id,
-            });
-          },
-          onHandover: (event: SseHandoverEvent) => {
-            setHandoverNotice({
-              handover_id: event.handover_id,
-              reason_code: event.reason_code,
-              message: event.message,
-              evidence_ids: event.evidence_ids ?? [],
-            });
-            setStatus("handed_over");
-            attachEvidenceToLastAssistant(event.evidence_ids ?? []);
-          },
-          onDone: (event) => {
-            setStatus(event.status);
-            setLastTraceId(event.trace_id);
-          },
-        });
+          { signal },
+        );
       } catch (err) {
+        if (isAbortError(err) || requestGenRef.current !== gen) return;
         if (err instanceof ApiClientError) {
           setError(err);
         } else {
@@ -353,10 +429,13 @@ export function ChatView() {
           });
         }
       } finally {
-        setSending(false);
+        if (requestGenRef.current === gen) {
+          sendingRef.current = false;
+          setSending(false);
+        }
       }
     },
-    [session, conversationId, sending, initializing],
+    [session, conversationId, sending, initializing, nextRequestContext],
   );
 
   const handleFormSubmit = (event: FormEvent) => {
@@ -373,17 +452,23 @@ export function ChatView() {
 
   const handleConfirmationAnswer = useCallback(
     async (answer: ConfirmationAnswer) => {
-      if (!session || !pendingConfirmation || confirming) return;
+      if (!session || !pendingConfirmation || confirmingRef.current || confirming) return;
+      confirmingRef.current = true;
       setConfirming(true);
+      setSubmittingAnswer(answer);
       setError(null);
       const currentTool = pendingConfirmation.tool;
+      const { gen, signal } = nextRequestContext();
 
       try {
         const res: ConfirmationResponse = await submitConfirmation(
           session.access_token,
           pendingConfirmation.confirmation_id,
           answer,
+          undefined,
+          signal,
         );
+        if (requestGenRef.current !== gen) return;
         setPendingConfirmation(null);
 
         if (res.status === "executed" || res.executed) {
@@ -439,6 +524,7 @@ export function ChatView() {
           setStatus("handed_over");
         }
       } catch (err) {
+        if (isAbortError(err) || requestGenRef.current !== gen) return;
         if (err instanceof ApiClientError) {
           setError(err);
         } else {
@@ -449,10 +535,14 @@ export function ChatView() {
           });
         }
       } finally {
-        setConfirming(false);
+        if (requestGenRef.current === gen) {
+          confirmingRef.current = false;
+          setConfirming(false);
+          setSubmittingAnswer(null);
+        }
       }
     },
-    [session, pendingConfirmation, confirming],
+    [session, pendingConfirmation, confirming, nextRequestContext],
   );
 
   if (!ready) {
@@ -533,7 +623,7 @@ export function ChatView() {
           </div>
         </div>
 
-        <div className="space-y-4 px-4 py-5 sm:px-6" aria-live="polite">
+        <div className="space-y-4 px-4 py-5 sm:px-6">
           {error ? <ErrorBanner error={error} onDismiss={() => setError(null)} /> : null}
 
           {handoverNotice || status === "handed_over" ? (
@@ -604,7 +694,7 @@ export function ChatView() {
             </div>
           ) : null}
 
-          <div className="space-y-4">
+          <div className="space-y-4" aria-live="polite">
             {messages.map((msg) => {
               const isCustomer = msg.role === "customer";
               const isSystem = msg.role === "system";
@@ -660,6 +750,7 @@ export function ChatView() {
             <ConfirmationCard
               confirmation={pendingConfirmation}
               submitting={confirming}
+              submittingAnswer={submittingAnswer}
               onAnswer={(answer) => void handleConfirmationAnswer(answer)}
             />
           ) : null}

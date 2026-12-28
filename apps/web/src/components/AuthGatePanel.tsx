@@ -67,7 +67,7 @@ export function AuthGatePanel({ title, description, requiredRoles }: AuthGatePan
         <form onSubmit={handleSubmit} className="mt-6 space-y-4">
           <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600">
             Amazon Cognito sign-in will appear here when deployed. For API testing with an issued
-            access token, paste your bearer token below. Tokens are kept in session memory only.
+            access token, paste your bearer token below. Tokens are kept in browser session storage.
           </div>
 
           <div className="space-y-1.5">

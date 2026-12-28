@@ -101,6 +101,13 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
   });
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -133,6 +140,9 @@ async function requestJson<T>(
       signal: options.signal,
     });
   } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     const message =
       err instanceof Error ? err.message : "Could not reach the ResolveDesk API.";
     throw new ApiClientError({
@@ -170,11 +180,13 @@ export async function mintDevToken(payload: DevTokenRequest): Promise<AuthSessio
 export async function createConversation(
   token: string,
   idempotencyKey = createIdempotencyKey(),
+  signal?: AbortSignal,
 ): Promise<ConversationCreated> {
   return requestJson<ConversationCreated>("/v1/conversations", {
     method: "POST",
     token,
     idempotencyKey,
+    signal,
   });
 }
 
@@ -197,17 +209,32 @@ export interface MessageStreamHandlers {
   onDone?: (event: SseDoneEvent) => void;
 }
 
+const KNOWN_SSE_EVENTS = new Set([
+  "delta",
+  "confirmation_required",
+  "action_blocked",
+  "handover",
+  "done",
+]);
+
 function dispatchSseEvent(
   eventName: string,
   rawData: string,
   handlers: MessageStreamHandlers,
 ): void {
   if (!rawData) return;
+  if (!KNOWN_SSE_EVENTS.has(eventName)) return;
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawData);
   } catch {
-    return;
+    throw new ApiClientError({
+      message: `Received malformed JSON payload for stream event "${eventName}".`,
+      code: "malformed_sse_event",
+      status: 0,
+      traceId: "client-stream-error",
+    });
   }
 
   switch (eventName) {
@@ -298,6 +325,9 @@ export async function sendMessageStream(
       },
     );
   } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     const message =
       err instanceof Error ? err.message : "Could not reach the ResolveDesk API.";
     throw new ApiClientError({
@@ -346,6 +376,7 @@ export async function submitConfirmation(
   confirmationId: string,
   answer: ConfirmationAnswer,
   idempotencyKey = createIdempotencyKey(),
+  signal?: AbortSignal,
 ): Promise<ConfirmationResponse> {
   return requestJson<ConfirmationResponse>(
     `/v1/confirmations/${encodeURIComponent(confirmationId)}`,
@@ -354,6 +385,7 @@ export async function submitConfirmation(
       token,
       body: { answer },
       idempotencyKey,
+      signal,
     },
   );
 }

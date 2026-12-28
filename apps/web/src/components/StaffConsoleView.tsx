@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AuthGatePanel } from "./AuthGatePanel";
 import { useAuth } from "./AuthProvider";
@@ -25,14 +25,25 @@ export function StaffConsoleView() {
     ApiClientError | { message: string; code?: string; traceId?: string } | null
   >(null);
 
+  const requestGenRef = useRef(0);
   const canAccess = session && (session.role === "staff" || session.role === "manager");
+
+  useEffect(() => {
+    return () => {
+      requestGenRef.current += 1;
+    };
+  }, []);
 
   const loadPage = useCallback(
     async (cursor: string | null, append: boolean) => {
       if (!session || (session.role !== "staff" && session.role !== "manager")) return;
+      const gen = requestGenRef.current + 1;
+      requestGenRef.current = gen;
       if (append) {
         setLoadingMore(true);
       } else {
+        setItems([]);
+        setNextCursor(null);
         setLoading(true);
       }
       setError(null);
@@ -42,9 +53,11 @@ export function StaffConsoleView() {
           limit: 20,
           cursor,
         });
+        if (requestGenRef.current !== gen) return;
         setItems((prev) => (append ? [...prev, ...res.items] : res.items));
         setNextCursor(res.next_cursor ?? null);
       } catch (err) {
+        if (requestGenRef.current !== gen) return;
         if (err instanceof ApiClientError) {
           setError(err);
         } else {
@@ -55,20 +68,34 @@ export function StaffConsoleView() {
           });
         }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (requestGenRef.current === gen) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [session, pendingOnly],
   );
 
   useEffect(() => {
-    if (!ready || !canAccess) return;
+    if (!ready) return;
+    if (!canAccess) {
+      requestGenRef.current += 1;
+      setItems([]);
+      setNextCursor(null);
+      setNotesById({});
+      setSuccessMessage(null);
+      setError(null);
+      setLoading(false);
+      setLoadingMore(false);
+      return;
+    }
     void loadPage(null, false);
   }, [ready, canAccess, loadPage]);
 
   const handleDecision = async (handoverId: string, decision: HandoverDecision) => {
     if (!session) return;
+    const gen = requestGenRef.current;
     setSubmittingId(handoverId);
     setError(null);
     setSuccessMessage(null);
@@ -79,6 +106,7 @@ export function StaffConsoleView() {
         decision,
         notesById[handoverId] ?? null,
       );
+      if (requestGenRef.current !== gen) return;
       setItems((prev) => {
         if (pendingOnly) {
           return prev.filter((item) => item.id !== handoverId);
@@ -94,6 +122,7 @@ export function StaffConsoleView() {
         `Handover ${handoverId} marked as ${humanizeCode(decision).toLowerCase()}.`,
       );
     } catch (err) {
+      if (requestGenRef.current !== gen) return;
       if (err instanceof ApiClientError) {
         setError(err);
       } else {
@@ -104,7 +133,9 @@ export function StaffConsoleView() {
         });
       }
     } finally {
-      setSubmittingId(null);
+      if (requestGenRef.current === gen) {
+        setSubmittingId(null);
+      }
     }
   };
 
@@ -354,7 +385,7 @@ export function StaffConsoleView() {
         <div className="flex justify-center">
           <button
             type="button"
-            disabled={loadingMore}
+            disabled={loading || loadingMore}
             onClick={() => void loadPage(nextCursor, true)}
             className="rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 disabled:opacity-50"
           >
