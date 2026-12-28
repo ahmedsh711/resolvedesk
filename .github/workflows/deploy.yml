@@ -104,6 +104,8 @@ jobs:
             fi
             if [ -n "${ingestion_uri}" ]; then
               export TF_VAR_ingestion_image_uri="${ingestion_uri}"
+            elif [ -n "${PLAN_IMAGE_URI}" ]; then
+              export TF_VAR_ingestion_image_uri="${PLAN_IMAGE_URI}"
             else
               unset TF_VAR_ingestion_image_uri
             fi
@@ -200,6 +202,7 @@ jobs:
           TF_VAR_site_bucket_name: ${{ vars.DEV_SITE_BUCKET_NAME }}
           TF_VAR_policy_bucket_name: ${{ vars.DEV_POLICY_BUCKET_NAME }}
           TF_VAR_ingestion_image_uri: ${{ vars.DEV_INGESTION_IMAGE_URI }}
+          TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
           DEV_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.DEV_CLOUDFRONT_DISTRIBUTION_ID }}
         run: |
           set -euo pipefail
@@ -216,8 +219,7 @@ jobs:
             exit 1
           fi
           if [ -z "${TF_VAR_ingestion_image_uri}" ]; then
-            echo "DEV_INGESTION_IMAGE_URI repository variable is required." >&2
-            exit 1
+            export TF_VAR_ingestion_image_uri="${IMAGE_URI}"
           fi
           terraform -chdir=infra/envs/dev init -reconfigure -input=false \
             -backend-config="bucket=${TF_STATE_BUCKET}" \
@@ -385,6 +387,7 @@ jobs:
           TF_VAR_site_bucket_name: ${{ vars.PROD_SITE_BUCKET_NAME }}
           TF_VAR_policy_bucket_name: ${{ vars.PROD_POLICY_BUCKET_NAME }}
           TF_VAR_ingestion_image_uri: ${{ vars.PROD_INGESTION_IMAGE_URI }}
+          TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
           PROD_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.PROD_CLOUDFRONT_DISTRIBUTION_ID }}
         run: |
           set -euo pipefail
@@ -401,8 +404,7 @@ jobs:
             exit 1
           fi
           if [ -z "${TF_VAR_ingestion_image_uri}" ]; then
-            echo "PROD_INGESTION_IMAGE_URI repository variable is required." >&2
-            exit 1
+            export TF_VAR_ingestion_image_uri="${IMAGE_URI}"
           fi
           terraform -chdir=infra/envs/prod init -reconfigure -input=false \
             -backend-config="bucket=${TF_STATE_BUCKET}" \

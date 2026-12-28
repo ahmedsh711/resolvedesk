@@ -13,6 +13,8 @@ locals {
 }
 
 resource "aws_ecr_repository" "api" {
+  count = var.create_ecr_repository ? 1 : 0
+
   name                 = "${var.name_prefix}-api"
   image_tag_mutability = "IMMUTABLE"
 
@@ -26,7 +28,9 @@ resource "aws_ecr_repository" "api" {
 }
 
 resource "aws_ecr_lifecycle_policy" "api" {
-  repository = aws_ecr_repository.api.name
+  count = var.create_ecr_repository ? 1 : 0
+
+  repository = aws_ecr_repository.api[0].name
 
   policy = jsonencode({
     rules = [
@@ -47,6 +51,8 @@ resource "aws_ecr_lifecycle_policy" "api" {
 }
 
 data "aws_iam_policy_document" "ecr_lambda_pull" {
+  count = var.create_ecr_repository ? 1 : 0
+
   statement {
     sid    = "AllowLambdaPullImage"
     effect = "Allow"
@@ -70,8 +76,10 @@ data "aws_iam_policy_document" "ecr_lambda_pull" {
 }
 
 resource "aws_ecr_repository_policy" "api" {
-  repository = aws_ecr_repository.api.name
-  policy     = data.aws_iam_policy_document.ecr_lambda_pull.json
+  count = var.create_ecr_repository ? 1 : 0
+
+  repository = aws_ecr_repository.api[0].name
+  policy     = data.aws_iam_policy_document.ecr_lambda_pull[0].json
 }
 
 resource "aws_cloudwatch_log_group" "api" {
