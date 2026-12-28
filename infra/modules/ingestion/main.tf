@@ -81,7 +81,7 @@ resource "aws_sqs_queue" "ingestion_dlq" {
 
 resource "aws_sqs_queue" "ingestion" {
   name                       = "${var.name_prefix}-ingestion"
-  visibility_timeout_seconds = 360
+  visibility_timeout_seconds = var.visibility_timeout_seconds
   message_retention_seconds  = 345600
   sqs_managed_sse_enabled    = true
 
@@ -89,6 +89,13 @@ resource "aws_sqs_queue" "ingestion" {
     deadLetterTargetArn = aws_sqs_queue.ingestion_dlq.arn
     maxReceiveCount     = 3
   })
+
+  lifecycle {
+    precondition {
+      condition     = var.timeout < var.visibility_timeout_seconds
+      error_message = "Ingestion Lambda timeout must be lower than the SQS queue visibility_timeout_seconds."
+    }
+  }
 }
 
 data "aws_iam_policy_document" "allow_s3_to_sqs" {
@@ -108,6 +115,12 @@ data "aws_iam_policy_document" "allow_s3_to_sqs" {
       test     = "ArnEquals"
       variable = "aws:SourceArn"
       values   = [aws_s3_bucket.policies.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
     }
   }
 }

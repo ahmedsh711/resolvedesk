@@ -153,6 +153,7 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
       "ecr:CreateRepository",
       "ecr:DeleteLifecyclePolicy",
       "ecr:DeleteRepository",
+      "ecr:DeleteRepositoryPolicy",
       "ecr:DescribeImages",
       "ecr:DescribeRepositories",
       "ecr:GetDownloadUrlForLayer",
@@ -216,6 +217,7 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
       "s3:DeleteBucket",
       "s3:DeleteBucketPolicy",
       "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
       "s3:GetAccelerateConfiguration",
       "s3:GetBucketAcl",
       "s3:GetBucketCORS",
@@ -236,6 +238,7 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
       "s3:GetObjectTagging",
       "s3:GetReplicationConfiguration",
       "s3:ListBucket",
+      "s3:ListBucketVersions",
       "s3:PutBucketNotification",
       "s3:PutBucketPolicy",
       "s3:PutBucketPublicAccessBlock",
@@ -290,11 +293,20 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
   }
 
   statement {
+    sid    = "CognitoUserPoolCreateAndList"
+    effect = "Allow"
+    actions = [
+      "cognito-idp:CreateUserPool",
+      "cognito-idp:ListUserPools",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
     sid    = "CognitoManage"
     effect = "Allow"
     actions = [
       "cognito-idp:CreateGroup",
-      "cognito-idp:CreateUserPool",
       "cognito-idp:CreateUserPoolClient",
       "cognito-idp:DeleteGroup",
       "cognito-idp:DeleteUserPool",
@@ -306,7 +318,6 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
       "cognito-idp:ListGroups",
       "cognito-idp:ListTagsForResource",
       "cognito-idp:ListUserPoolClients",
-      "cognito-idp:ListUserPools",
       "cognito-idp:SetUserPoolMfaConfig",
       "cognito-idp:TagResource",
       "cognito-idp:UntagResource",
@@ -342,14 +353,12 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
     effect = "Allow"
     actions = [
       "cloudwatch:DeleteAlarms",
-      "cloudwatch:DescribeAlarms",
       "cloudwatch:ListTagsForResource",
       "cloudwatch:PutMetricAlarm",
       "cloudwatch:TagResource",
       "cloudwatch:UntagResource",
       "logs:CreateLogGroup",
       "logs:DeleteLogGroup",
-      "logs:DescribeLogGroups",
       "logs:ListTagsForResource",
       "logs:PutRetentionPolicy",
       "logs:TagResource",
@@ -394,7 +403,10 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
       "budgets:DescribeBudgets",
       "budgets:DescribeNotificationsForBudget",
       "budgets:DescribeSubscribersForNotification",
+      "budgets:ListTagsForResource",
       "budgets:ModifyBudget",
+      "budgets:TagResource",
+      "budgets:UntagResource",
       "budgets:ViewBudget",
     ]
     resources = [

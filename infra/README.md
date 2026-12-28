@@ -30,14 +30,14 @@ No `terraform apply` runs without explicit approval. Only local formatting and v
 ## Bootstrap Steps (after explicit approval)
 
 1. Turn on MFA for the AWS account root user and enable billing alerts in the Billing console (`us-east-1`).
-2. Create the state bucket and OIDC roles from `infra/bootstrap/oidc-and-state/` once, then store the resulting bucket name and role ARNs in GitHub repository/environment variables.
-3. Put `DATABASE_URL` in SSM Parameter Store at `/resolvedesk/dev/database_url` (and `/resolvedesk/prod/database_url` before deploying `prod`).
-4. Pass backend settings at `init` time with `-backend-config` so no bucket names are hardcoded:
+2. Create the state bucket and OIDC roles from `infra/bootstrap/oidc-and-state/` once, then store the resulting bucket name and role ARNs in GitHub repository/environment variables. Make sure `vars.ECR_REPOSITORY` starts with `resolvedesk-` so it matches the scoped ECR permissions in `github-deploy-role`.
+3. Put `DATABASE_URL` in SSM Parameter Store at `/resolvedesk/dev/database_url` (and `/resolvedesk/prod/database_url` before deploying `prod`). Note: Terraform passes `DATABASE_URL_PARAM_NAME` (not plaintext credentials); wire runtime SSM resolution in `apps/api/src/resolvedesk_api/server.py` (which currently reads `DATABASE_URL` directly) before live AWS deployment.
+4. Pass backend settings at `init` time with `-backend-config` so no bucket names are hardcoded (use `key=dev/terraform.tfstate` for dev and `key=prod/terraform.tfstate` for prod to match `.github/workflows/deploy.yml`):
 
 ```sh
 terraform init \
   -backend-config="bucket=<state-bucket-name>" \
-  -backend-config="key=envs/dev/terraform.tfstate" \
+  -backend-config="key=dev/terraform.tfstate" \
   -backend-config="region=us-east-1"
 ```
 

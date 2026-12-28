@@ -46,6 +46,34 @@ resource "aws_ecr_lifecycle_policy" "api" {
   })
 }
 
+data "aws_iam_policy_document" "ecr_lambda_pull" {
+  statement {
+    sid    = "AllowLambdaPullImage"
+    effect = "Allow"
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    actions = [
+      "ecr:BatchGetImage",
+      "ecr:GetDownloadUrlForLayer",
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
+  }
+}
+
+resource "aws_ecr_repository_policy" "api" {
+  repository = aws_ecr_repository.api.name
+  policy     = data.aws_iam_policy_document.ecr_lambda_pull.json
+}
+
 resource "aws_cloudwatch_log_group" "api" {
   name              = "/aws/lambda/${local.function_name}"
   retention_in_days = var.log_retention_days
@@ -144,15 +172,26 @@ resource "aws_lambda_function" "api" {
   ]
 }
 
+# Leave CORS unset on the Function URL so FastAPI CORSMiddleware is the single
+# source of truth for CORS headers (avoids duplicate Access-Control-Allow-Origin).
 resource "aws_lambda_function_url" "api" {
   function_name      = aws_lambda_function.api.function_name
   authorization_type = "NONE"
   invoke_mode        = "RESPONSE_STREAM"
+}
 
-  cors {
-    allow_origins = var.cors_origins
-    allow_methods = ["GET", "POST", "HEAD"]
-    allow_headers = ["authorization", "content-type", "idempotency-key", "x-trace-id"]
-    max_age       = 300
-  }
+resource "aws_lambda_permission" "function_url_public" {
+  statement_id           = "FunctionURLAllowPublicAccess"
+  action                 = "lambda:InvokeFunctionUrl"
+  function_name          = aws_lambda_function.api.function_name
+  principal              = "*"
+  function_url_auth_type = "NONE"
+}
+
+resource "aws_lambda_permission" "function_url_invoke_public" {
+  statement_id             = "FunctionURLInvokeAllowPublicAccess"
+  action                   = "lambda:InvokeFunction"
+  function_name            = aws_lambda_function.api.function_name
+  principal                = "*"
+  invoked_via_function_url = true
 }

@@ -31,7 +31,7 @@ resource "aws_cognito_user_pool" "this" {
   schema {
     name                = "customer_id"
     attribute_data_type = "String"
-    mutable             = true
+    mutable             = false
     required            = false
 
     string_attribute_constraints {
@@ -51,6 +51,8 @@ resource "aws_cognito_user_pool_client" "web" {
   supported_identity_providers         = ["COGNITO"]
   callback_urls                        = var.callback_urls
   logout_urls                          = var.logout_urls
+  read_attributes                      = ["email", "email_verified", "custom:customer_id"]
+  write_attributes                     = ["email"]
   prevent_user_existence_errors        = "ENABLED"
   enable_token_revocation              = true
 

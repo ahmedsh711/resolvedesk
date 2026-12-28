@@ -30,9 +30,15 @@ variable "memory_size" {
 }
 
 variable "timeout" {
-  description = "Ingestion Lambda timeout in seconds (must be below queue visibility timeout)."
+  description = "Ingestion Lambda timeout in seconds (must stay below queue visibility_timeout_seconds)."
   type        = number
   default     = 120
+}
+
+variable "visibility_timeout_seconds" {
+  description = "Main SQS queue visibility timeout in seconds (recommended: 6x Lambda timeout)."
+  type        = number
+  default     = 720
 }
 
 variable "log_retention_days" {
