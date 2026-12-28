@@ -1075,7 +1075,7 @@ def _get_git_commit(repo_root: Path = REPO_ROOT) -> str:
     return proc.stdout.strip() or "unknown"
 
 
-def _sanitize_log_file(path: Path, tau2_paced: ModuleType) -> None:
+def _sanitize_file(path: Path, tau2_paced: ModuleType) -> None:
     if not path.is_file():
         return
     try:
@@ -1365,9 +1365,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
             finally:
                 results_path = _locate_results_file(data_dir_env, args.data_dir, save_to)
-                _sanitize_log_file(log_path, tau2_paced)
-                if results_path.is_file():
-                    tau2_paced.sanitize_results_file(results_path)
+                _sanitize_file(log_path, tau2_paced)
+                _sanitize_file(results_path, tau2_paced)
             print(f"arm={label} exit_code={proc.returncode} log_path={log_path}")
             if proc.returncode != 0:
                 print(

@@ -826,3 +826,15 @@ def test_is_git_clean_uses_utf8_and_untracked_normal(monkeypatch: pytest.MonkeyP
     assert "--untracked-files=normal" in captured["cmd"]
     assert captured["kwargs"]["encoding"] == "utf-8"
     assert captured["kwargs"]["errors"] == "replace"
+
+
+def test_sanitize_file_handles_non_utf8_bytes(tmp_path: Path) -> None:
+    harness = _load_harness()
+    tau2_paced = harness._load_script_module("_rd_tau2_paced", "tau2_paced.py")
+    bad_file = tmp_path / "partial_results.json"
+    bad_file.write_bytes(b"prefix \xff api_key=RAWSECRET999 suffix")
+
+    harness._sanitize_file(bad_file, tau2_paced)
+    sanitized = bad_file.read_text(encoding="utf-8")
+    assert "RAWSECRET999" not in sanitized
+    assert "api_key=[REDACTED]" in sanitized
