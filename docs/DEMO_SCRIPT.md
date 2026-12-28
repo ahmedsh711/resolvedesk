@@ -62,9 +62,10 @@ Open `http://127.0.0.1:13000/` in a browser. Confirm the dev role switcher is vi
 ### 1:10 to 1:40: Policy block and customer refusal (30s)
 
 **Do:**
+*(Presenter note: copy the dispute `case_id` from the active badge and click **New conversation** before sending the `$250` refund prompt, so each flow matches `resolvedesk.spec.ts` in its own clean case.)*
 1. Send:
    `Please refund a $250 overdraft fee`
-2. Point at the **Action blocked** alert showing `amount_exceeds_limit` (no confirmation card appears, nothing executes).
+2. Copy this blocked-refund `case_id` and point at the **Action blocked** alert showing `amount_exceeds_limit` (no confirmation card appears, nothing executes).
 3. Click **New conversation**.
 4. Send:
    `Please refund a $35 monthly fee`
@@ -77,6 +78,7 @@ Open `http://127.0.0.1:13000/` in a browser. Confirm the dev role switcher is vi
 ### 1:40 to 2:10: Handover, staff console, and manager audit (30s)
 
 **Do:**
+*(Presenter note: make sure the blocked-refund `case_id` from step 2 above is copied, then click **New conversation** so the handover runs in its own clean case.)*
 1. Send:
    `Please connect me to a human specialist`
 2. Point at the **Human is taking over** status banner with the handover ID.
@@ -104,7 +106,7 @@ Open `http://127.0.0.1:13000/` in a browser. Confirm the dev role switcher is vi
 ### 2:40 to 3:00: One known limitation and next step (20s)
 
 **Say:**
-> "One known limitation: on live free-tier `gemini/gemini-3.5-flash-lite`, the baseline scored `0/9` on `dev` (Wilson 95% CI `0.0%` to `29.9%`) and `0/5` on `val[0:5]` (CI `0.0%` to `43.45%`), and our paired `resolvedesk` validation run hit the `500` requests/day cap during `task_048`. Before that quota stop, a `500`-character evidence excerpt cap also truncated long internal protocols mid-sentence. Next step: re-run the paired validation set after quota reset with the raised `2,500`-character excerpt cap, then freeze a release and evaluate the untouched 47 held-out test tasks once."
+> "One known limitation: on live free-tier `gemini/gemini-3.5-flash-lite`, the baseline scored `0/9` on `dev` (Wilson 95% CI `0.0%` to `29.9%`) and `0/5` on `val[0:5]` (CI `0.0%` to `43.45%`), and our paired `resolvedesk` validation run (`phase3_val5_resolvedesk`) hit the `500` requests/day cap during `task_048` (`0/5` evaluated). Separately, in the `dev` smoke run (`task_091`, `phase3_dev1_smoke_v4`), a `500`-character evidence excerpt cap truncated long internal protocols mid-sentence. Next step: re-run the paired validation set after quota reset with the raised `2,500`-character excerpt cap, then freeze a release and evaluate the untouched 47 held-out test tasks once."
 
 ---
 
