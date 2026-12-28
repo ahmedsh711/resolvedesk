@@ -308,7 +308,11 @@ def test_cost_runbook_matches_budget_configuration() -> None:
 
 
 def test_runbooks_contain_no_real_account_ids_or_secrets() -> None:
-    for filename in sorted(ALARM_RUNBOOK_MAP.values()) + [ROLLBACK_RUNBOOK.name]:
+    checked_files = sorted(ALARM_RUNBOOK_MAP.values()) + [
+        ROLLBACK_RUNBOOK.name,
+        "aws-bootstrap.md",
+    ]
+    for filename in checked_files:
         content = (RUNBOOKS_DIR / filename).read_text(encoding="utf-8")
 
         for account_id in AWS_ACCOUNT_ID_RE.findall(content):

@@ -33,6 +33,11 @@ output "cognito_client_id" {
   value       = module.login.client_id
 }
 
+output "cognito_domain_url" {
+  description = "HTTPS base URL for the prod Cognito Hosted UI domain."
+  value       = module.login.cognito_domain_url
+}
+
 output "policy_bucket_name" {
   description = "Private S3 bucket holding prod policy documents."
   value       = module.ingestion.policy_bucket_name

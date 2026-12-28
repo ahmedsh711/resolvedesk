@@ -12,7 +12,14 @@ interface AuthGatePanelProps {
 }
 
 export function AuthGatePanel({ title, description, requiredRoles }: AuthGatePanelProps) {
-  const { session, authLoading, selectDevPreset, setManualToken } = useAuth();
+  const {
+    session,
+    authLoading,
+    cognitoConfigured,
+    selectDevPreset,
+    signInWithCognito,
+    setManualToken,
+  } = useAuth();
   const [tokenInput, setTokenInput] = useState("");
   const [selectedRole, setSelectedRole] = useState<Role>(requiredRoles?.[0] ?? "customer");
   const [customerIdInput, setCustomerIdInput] = useState("");
@@ -26,6 +33,69 @@ export function AuthGatePanel({ title, description, requiredRoles }: AuthGatePan
   const allowedPresets = requiredRoles
     ? DEV_PRESETS.filter((preset) => requiredRoles.includes(preset.role))
     : DEV_PRESETS;
+
+  const manualTokenForm = (
+    <form onSubmit={handleSubmit} className="space-y-4">
+      <div className="space-y-1.5">
+        <label htmlFor="bearer-token-input" className="block text-sm font-medium text-slate-800">
+          Bearer access token
+        </label>
+        <input
+          id="bearer-token-input"
+          type="password"
+          autoComplete="off"
+          value={tokenInput}
+          onChange={(e) => setTokenInput(e.target.value)}
+          placeholder="Paste RS256 access token"
+          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+          required
+        />
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <label htmlFor="role-select" className="block text-sm font-medium text-slate-800">
+            Display role
+          </label>
+          <select
+            id="role-select"
+            value={selectedRole}
+            onChange={(e) => setSelectedRole(e.target.value as Role)}
+            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+          >
+            <option value="customer">Customer</option>
+            <option value="staff">Staff</option>
+            <option value="manager">Manager</option>
+          </select>
+        </div>
+        {selectedRole === "customer" ? (
+          <div className="space-y-1.5">
+            <label
+              htmlFor="customer-id-input"
+              className="block text-sm font-medium text-slate-800"
+            >
+              Customer label (optional)
+            </label>
+            <input
+              id="customer-id-input"
+              type="text"
+              value={customerIdInput}
+              onChange={(e) => setCustomerIdInput(e.target.value)}
+              placeholder="From token"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+            />
+          </div>
+        ) : null}
+      </div>
+
+      <button
+        type="submit"
+        className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
+      >
+        Continue with token
+      </button>
+    </form>
+  );
 
   return (
     <section className="mx-auto max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8">
@@ -63,72 +133,31 @@ export function AuthGatePanel({ title, description, requiredRoles }: AuthGatePan
             ))}
           </div>
         </div>
-      ) : (
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600">
-            Amazon Cognito sign-in will appear here when deployed. For API testing with an issued
-            access token, paste your bearer token below. Tokens are kept in browser session storage.
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="bearer-token-input" className="block text-sm font-medium text-slate-800">
-              Bearer access token
-            </label>
-            <input
-              id="bearer-token-input"
-              type="password"
-              autoComplete="off"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Paste RS256 access token"
-              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
-              required
-            />
-          </div>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label htmlFor="role-select" className="block text-sm font-medium text-slate-800">
-                Display role
-              </label>
-              <select
-                id="role-select"
-                value={selectedRole}
-                onChange={(e) => setSelectedRole(e.target.value as Role)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
-              >
-                <option value="customer">Customer</option>
-                <option value="staff">Staff</option>
-                <option value="manager">Manager</option>
-              </select>
-            </div>
-            {selectedRole === "customer" ? (
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="customer-id-input"
-                  className="block text-sm font-medium text-slate-800"
-                >
-                  Customer label (optional)
-                </label>
-                <input
-                  id="customer-id-input"
-                  type="text"
-                  value={customerIdInput}
-                  onChange={(e) => setCustomerIdInput(e.target.value)}
-                  placeholder="From token"
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
-                />
-              </div>
-            ) : null}
-          </div>
-
+      ) : cognitoConfigured ? (
+        <div className="mt-6 space-y-4">
           <button
-            type="submit"
-            className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
+            type="button"
+            disabled={authLoading}
+            onClick={() => void signInWithCognito()}
+            className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 disabled:opacity-50"
           >
-            Continue with token
+            {authLoading ? "Redirecting to Cognito..." : "Sign in with Cognito"}
           </button>
-        </form>
+
+          <details className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <summary className="cursor-pointer rounded text-xs font-medium text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500">
+              Advanced: continue with bearer token
+            </summary>
+            <div className="mt-4">{manualTokenForm}</div>
+          </details>
+        </div>
+      ) : (
+        <div className="mt-6 space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600">
+            Cognito is not configured for this build. Paste an RS256 bearer token for API testing.
+          </div>
+          {manualTokenForm}
+        </div>
       )}
     </section>
   );
