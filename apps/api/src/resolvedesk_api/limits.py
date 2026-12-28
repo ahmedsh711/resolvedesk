@@ -49,10 +49,14 @@ class SlidingWindowRateLimiter:
         window_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if max_requests <= 0:
+        if isinstance(max_requests, bool) or max_requests <= 0:
             raise ValueError("max_requests must be positive")
-        if window_seconds <= 0:
-            raise ValueError("window_seconds must be positive")
+        if (
+            isinstance(window_seconds, bool)
+            or not math.isfinite(window_seconds)
+            or window_seconds <= 0
+        ):
+            raise ValueError("window_seconds must be a positive finite number")
         self._max_requests = max_requests
         self._window_seconds = window_seconds
         self._clock = clock
@@ -146,7 +150,10 @@ class DailySpendLimiter:
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
 
     def _current_date(self) -> str:
-        return self._clock().astimezone(UTC).date().isoformat()
+        current = self._clock()
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("clock must return a timezone-aware datetime")
+        return current.astimezone(UTC).date().isoformat()
 
     def check_allowed(self) -> None:
         """Raise HTTP 429 if today's spend or request count has reached its cap."""
@@ -170,6 +177,10 @@ class DailySpendLimiter:
         request_count: int = 1,
     ) -> tuple[int, int]:
         """Record usage for the current UTC day and return the updated totals."""
+        if not _is_non_negative_int(spend_microusd):
+            raise ValueError("spend_microusd must be a non-negative integer")
+        if not _is_non_negative_int(request_count):
+            raise ValueError("request_count must be a non-negative integer")
         return self._store.add_daily_usage(
             usage_date=self._current_date(),
             spend_microusd=spend_microusd,

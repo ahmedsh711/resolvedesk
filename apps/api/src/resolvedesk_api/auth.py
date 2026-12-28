@@ -48,13 +48,17 @@ class JwtAuthConfig(BaseModel):
     def _validate_config(self) -> JwtAuthConfig:
         if not self.issuer.strip():
             raise ValueError("issuer must be a non-empty string")
-        has_jwks = bool(self.jwks_url and self.jwks_url.strip())
-        has_pem = bool(self.public_key_pem and self.public_key_pem.strip())
-        if not (has_jwks or has_pem):
+        for field_name, value in (
+            ("audience", self.audience),
+            ("client_id", self.client_id),
+            ("jwks_url", self.jwks_url),
+            ("public_key_pem", self.public_key_pem),
+        ):
+            if value is not None and not value.strip():
+                raise ValueError(f"{field_name} must not be blank when provided")
+        if self.jwks_url is None and self.public_key_pem is None:
             raise ValueError("at least one of jwks_url or public_key_pem must be configured")
-        has_aud = bool(self.audience and self.audience.strip())
-        has_client_id = bool(self.client_id and self.client_id.strip())
-        if not (has_aud or has_client_id):
+        if self.audience is None and self.client_id is None:
             raise ValueError("at least one of audience or client_id must be configured")
         if self.leeway_seconds < 0:
             raise ValueError("leeway_seconds must be non-negative")
@@ -94,6 +98,8 @@ def _extract_role_and_groups(claims: dict[str, Any]) -> tuple[Role, tuple[str, .
 
 
 def _audience_matches(aud_claim: Any, expected: str) -> bool:
+    if not expected or not expected.strip():
+        return False
     if isinstance(aud_claim, str):
         return aud_claim == expected
     if isinstance(aud_claim, list) and all(isinstance(item, str) for item in aud_claim):
@@ -130,8 +136,13 @@ class JwtVerifier:
                 raise ApiError(401, "invalid_token", _AUTH_ERROR_MESSAGE)
             return
         if "aud" not in claims and self._config.client_id is not None:
+            expected_client_id = self._config.client_id
             client_id = claims.get("client_id")
-            if isinstance(client_id, str) and client_id == self._config.client_id:
+            if (
+                expected_client_id.strip()
+                and isinstance(client_id, str)
+                and client_id == expected_client_id
+            ):
                 return
             raise ApiError(401, "invalid_token", _AUTH_ERROR_MESSAGE)
         raise ApiError(401, "invalid_token", _AUTH_ERROR_MESSAGE)
@@ -170,7 +181,8 @@ class JwtVerifier:
 
         customer_id: str | None
         if role == "customer":
-            raw_customer_id = claims.get("custom:customer_id") or claims.get("sub")
+            raw_custom = claims.get("custom:customer_id")
+            raw_customer_id = claims.get("sub") if raw_custom is None else raw_custom
             if not isinstance(raw_customer_id, str) or not raw_customer_id.strip():
                 raise ApiError(401, "invalid_token", _AUTH_ERROR_MESSAGE)
             customer_id = raw_customer_id.strip()

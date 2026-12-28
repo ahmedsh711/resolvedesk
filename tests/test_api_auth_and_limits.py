@@ -231,7 +231,7 @@ def test_customer_id_extraction_prefers_custom_claim_over_sub() -> None:
     assert principal.groups == ()
 
 
-def test_customer_id_falls_back_to_sub_when_custom_claim_missing_or_empty() -> None:
+def test_customer_id_falls_back_to_sub_when_custom_claim_missing() -> None:
     private_pem, public_pem = _generate_rsa_keypair_pem()
     issuer = "https://local.resolvedesk.test"
     audience = "resolvedesk-web"
@@ -244,7 +244,6 @@ def test_customer_id_falls_back_to_sub_when_custom_claim_missing_or_empty() -> N
             "iss": issuer,
             "aud": audience,
             "sub": "sub_only_cust",
-            "custom:customer_id": "",
             "cognito:groups": ["customer"],
             "exp": now + 300,
         },
@@ -253,6 +252,33 @@ def test_customer_id_falls_back_to_sub_when_custom_claim_missing_or_empty() -> N
     )
     principal = verifier.verify_token(token)
     assert principal.customer_id == "sub_only_cust"
+
+
+@pytest.mark.parametrize("bad_customer_id", [False, 0, "", "   ", [], {}])
+def test_customer_id_fails_closed_on_falsy_or_blank_custom_claim(bad_customer_id: Any) -> None:
+    private_pem, public_pem = _generate_rsa_keypair_pem()
+    issuer = "https://local.resolvedesk.test"
+    audience = "resolvedesk-web"
+    verifier = JwtVerifier(
+        JwtAuthConfig(issuer=issuer, audience=audience, public_key_pem=public_pem)
+    )
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": issuer,
+            "aud": audience,
+            "sub": "sub_should_not_be_used",
+            "custom:customer_id": bad_customer_id,
+            "cognito:groups": ["customer"],
+            "exp": now + 300,
+        },
+        private_pem,
+        algorithm="RS256",
+    )
+    with pytest.raises(ApiError) as exc_info:
+        verifier.verify_token(token)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.code == "invalid_token"
 
 
 def test_group_precedence_selects_highest_known_role() -> None:
@@ -444,10 +470,39 @@ def test_aud_present_rejected_when_only_client_id_configured() -> None:
     verifier = JwtVerifier(
         JwtAuthConfig(issuer=issuer, client_id="client-a", public_key_pem=public_pem)
     )
+    for aud_value in ("some-aud", ""):
+        token = jwt.encode(
+            {
+                "iss": issuer,
+                "aud": aud_value,
+                "client_id": "client-a",
+                "sub": "cust_1",
+                "role": "customer",
+                "exp": int(time.time()) + 300,
+            },
+            private_pem,
+            algorithm="RS256",
+        )
+        with pytest.raises(ApiError) as exc_info:
+            verifier.verify_token(token)
+        assert exc_info.value.status_code == 401
+
+
+def test_empty_aud_claim_rejected() -> None:
+    private_pem, public_pem = _generate_rsa_keypair_pem()
+    issuer = "https://local.resolvedesk.test"
+    verifier = JwtVerifier(
+        JwtAuthConfig(
+            issuer=issuer,
+            audience="resolvedesk-web",
+            client_id="client-a",
+            public_key_pem=public_pem,
+        )
+    )
     token = jwt.encode(
         {
             "iss": issuer,
-            "aud": "some-aud",
+            "aud": "",
             "client_id": "client-a",
             "sub": "cust_1",
             "role": "customer",
@@ -506,6 +561,34 @@ def test_jwt_auth_config_validation() -> None:
         JwtAuthConfig(issuer="https://iss", audience="aud")
     with pytest.raises(ValidationError):
         JwtAuthConfig(issuer="https://iss", public_key_pem=public_pem)
+    with pytest.raises(ValidationError):
+        JwtAuthConfig(
+            issuer="https://iss",
+            audience="",
+            client_id="client-a",
+            public_key_pem=public_pem,
+        )
+    with pytest.raises(ValidationError):
+        JwtAuthConfig(
+            issuer="https://iss",
+            audience="aud",
+            client_id="",
+            public_key_pem=public_pem,
+        )
+    with pytest.raises(ValidationError):
+        JwtAuthConfig(
+            issuer="https://iss",
+            audience="aud",
+            jwks_url="   ",
+            public_key_pem=public_pem,
+        )
+    with pytest.raises(ValidationError):
+        JwtAuthConfig(
+            issuer="https://iss",
+            audience="aud",
+            jwks_url="https://cognito.example.com/.well-known/jwks.json",
+            public_key_pem="",
+        )
     with pytest.raises(ValidationError):
         JwtAuthConfig(
             issuer="https://iss",
@@ -678,3 +761,50 @@ def test_daily_usage_store_rejects_invalid_values() -> None:
         store.add_daily_usage(usage_date="2026-12-27", spend_microusd=-1, request_count=1)
     with pytest.raises(ValueError, match="request_count"):
         store.add_daily_usage(usage_date="2026-12-27", spend_microusd=10, request_count=True)
+
+
+@pytest.mark.parametrize("bad_window", [float("nan"), float("inf"), float("-inf"), 0.0, -5.0])
+def test_sliding_window_rate_limiter_rejects_invalid_window(bad_window: float) -> None:
+    with pytest.raises(ValueError, match="window_seconds"):
+        SlidingWindowRateLimiter(max_requests=5, window_seconds=bad_window)
+
+
+def test_daily_spend_limiter_validates_record_usage_and_timezone() -> None:
+    class _UncheckedStore:
+        def get_daily_usage(self, *, usage_date: str) -> tuple[int, int]:
+            return (0, 0)
+
+        def add_daily_usage(
+            self,
+            *,
+            usage_date: str,
+            spend_microusd: int,
+            request_count: int,
+        ) -> tuple[int, int]:
+            return (spend_microusd, request_count)
+
+    limiter = DailySpendLimiter(
+        max_daily_spend_microusd=1_000_000,
+        max_daily_requests=10,
+        store=_UncheckedStore(),
+        clock=lambda: datetime(2026, 12, 28, 12, 0, tzinfo=UTC),
+    )
+    with pytest.raises(ValueError, match="spend_microusd"):
+        limiter.record_usage(spend_microusd=True, request_count=1)
+    with pytest.raises(ValueError, match="spend_microusd"):
+        limiter.record_usage(spend_microusd=-10, request_count=1)
+    with pytest.raises(ValueError, match="request_count"):
+        limiter.record_usage(spend_microusd=10, request_count=False)
+    with pytest.raises(ValueError, match="request_count"):
+        limiter.record_usage(spend_microusd=10, request_count=-1)
+
+    naive_limiter = DailySpendLimiter(
+        max_daily_spend_microusd=1_000_000,
+        max_daily_requests=10,
+        store=_UncheckedStore(),
+        clock=lambda: datetime(2026, 12, 28, 12, 0),
+    )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        naive_limiter.check_allowed()
+    with pytest.raises(ValueError, match="timezone-aware"):
+        naive_limiter.record_usage(spend_microusd=10, request_count=1)
