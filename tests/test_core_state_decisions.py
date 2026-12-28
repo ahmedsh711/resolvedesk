@@ -255,17 +255,17 @@ class TestCaseLimitsAndState:
             chunk_id="c1",
             doc_id="d1",
             title="Policy",
-            excerpt="x" * 500,
+            excerpt="x" * 2500,
             score=0.9,
         )
-        assert len(snippet.excerpt) == 500
+        assert len(snippet.excerpt) == 2500
 
         with pytest.raises(ValidationError):
             EvidenceSnippet(
                 chunk_id="c1",
                 doc_id="d1",
                 title="Policy",
-                excerpt="x" * 501,
+                excerpt="x" * 2501,
                 score=0.9,
             )
 
