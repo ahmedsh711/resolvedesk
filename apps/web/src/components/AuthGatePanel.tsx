@@ -145,7 +145,7 @@ export function AuthGatePanel({ title, description, requiredRoles }: AuthGatePan
           </button>
 
           <details className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <summary className="cursor-pointer text-xs font-medium text-slate-700 focus:outline-none">
+            <summary className="cursor-pointer rounded text-xs font-medium text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500">
               Advanced: continue with bearer token
             </summary>
             <div className="mt-4">{manualTokenForm}</div>

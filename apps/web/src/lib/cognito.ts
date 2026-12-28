@@ -4,9 +4,21 @@ const PKCE_STORAGE_ID = "resolvedesk_cognito_pkce_v1";
 const AUTH_SOURCE_KEY = "resolvedesk_auth_source_v1";
 const ROLE_PRECEDENCE: readonly Role[] = ["manager", "staff", "customer"];
 
-const COGNITO_DOMAIN = (process.env.NEXT_PUBLIC_COGNITO_DOMAIN ?? "")
-  .trim()
-  .replace(/\/+$/, "");
+function normalizeCognitoDomain(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return "";
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash) return "";
+    if (parsed.username || parsed.password) return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+const COGNITO_DOMAIN = normalizeCognitoDomain(process.env.NEXT_PUBLIC_COGNITO_DOMAIN ?? "");
 const COGNITO_CLIENT_ID = (process.env.NEXT_PUBLIC_COGNITO_CLIENT_ID ?? "").trim();
 
 interface StoredPkceState {
@@ -66,6 +78,7 @@ function readPkceState(): StoredPkceState | null {
     if (
       typeof parsed.verifier === "string" &&
       parsed.verifier.length >= 43 &&
+      parsed.verifier.length <= 128 &&
       typeof parsed.state === "string" &&
       parsed.state.length > 0 &&
       typeof parsed.redirectUri === "string" &&
@@ -215,6 +228,9 @@ export async function completeCognitoCallback(search: string): Promise<AuthSessi
   }
   if (!stored || stored.state !== returnedState) {
     throw new Error("Sign-in state verification failed. Please try signing in again.");
+  }
+  if (stored.redirectUri !== getRedirectUri()) {
+    throw new Error("Sign-in redirect URI mismatch. Please try signing in again.");
   }
 
   const body = new URLSearchParams({

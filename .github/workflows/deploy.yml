@@ -239,10 +239,10 @@ jobs:
           if [ -z "${cf_dist_id}" ]; then
             cf_dist_id="$(terraform -chdir=infra/envs/dev output -raw cloudfront_distribution_id 2>/dev/null || true)"
           fi
-          cognito_domain_url="$(terraform -chdir=infra/envs/dev output -raw cognito_domain_url 2>/dev/null || true)"
-          cognito_client_id="$(terraform -chdir=infra/envs/dev output -raw cognito_client_id 2>/dev/null || true)"
-          if [ -z "${api_url}" ] || [ -z "${site_bucket}" ] || [ -z "${cf_dist_id}" ]; then
-            echo "Missing dev deploy target (api_url, site_bucket, or cloudfront_distribution_id)." >&2
+          cognito_domain_url="$(terraform -chdir=infra/envs/dev output -raw cognito_domain_url)"
+          cognito_client_id="$(terraform -chdir=infra/envs/dev output -raw cognito_client_id)"
+          if [ -z "${api_url}" ] || [ -z "${site_bucket}" ] || [ -z "${cf_dist_id}" ] || [ -z "${cognito_domain_url}" ] || [ -z "${cognito_client_id}" ]; then
+            echo "Missing dev deploy target (api_url, site_bucket, cloudfront_distribution_id, cognito_domain_url, or cognito_client_id)." >&2
             exit 1
           fi
           echo "api_url=${api_url}" >> "${GITHUB_OUTPUT}"
@@ -430,10 +430,10 @@ jobs:
           if [ -z "${prod_cf_dist_id}" ]; then
             prod_cf_dist_id="$(terraform -chdir=infra/envs/prod output -raw cloudfront_distribution_id 2>/dev/null || true)"
           fi
-          cognito_domain_url="$(terraform -chdir=infra/envs/prod output -raw cognito_domain_url 2>/dev/null || true)"
-          cognito_client_id="$(terraform -chdir=infra/envs/prod output -raw cognito_client_id 2>/dev/null || true)"
-          if [ -z "${prod_api_url}" ] || [ -z "${prod_site_bucket}" ] || [ -z "${prod_cf_dist_id}" ]; then
-            echo "Missing prod deploy target (prod_api_url, prod_site_bucket, or prod_cf_dist_id)." >&2
+          cognito_domain_url="$(terraform -chdir=infra/envs/prod output -raw cognito_domain_url)"
+          cognito_client_id="$(terraform -chdir=infra/envs/prod output -raw cognito_client_id)"
+          if [ -z "${prod_api_url}" ] || [ -z "${prod_site_bucket}" ] || [ -z "${prod_cf_dist_id}" ] || [ -z "${cognito_domain_url}" ] || [ -z "${cognito_client_id}" ]; then
+            echo "Missing prod deploy target (prod_api_url, prod_site_bucket, prod_cf_dist_id, cognito_domain_url, or cognito_client_id)." >&2
             exit 1
           fi
           echo "prod_api_url=${prod_api_url}" >> "${GITHUB_OUTPUT}"

@@ -28,4 +28,9 @@ variable "domain_prefix" {
   description = "Optional custom Cognito Hosted UI domain prefix."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.domain_prefix == "" || can(regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", var.domain_prefix))
+    error_message = "domain_prefix must be empty or a valid 1-63 character lowercase alphanumeric/hyphen label."
+  }
 }
