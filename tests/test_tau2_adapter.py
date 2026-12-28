@@ -1299,6 +1299,29 @@ def test_extract_kb_evidence_tau2_numbered_edge_cases() -> None:
     assert [s.score for s in capped] == [pytest.approx(20 - i + 0.5) for i in range(1, 7)]
     assert len(capped_summary) <= 600
 
+    # Content:-less doc with later Score: and Content: lines inside the body must keep
+    # earlier body lines and ignore the body Score: line.
+    contentless_with_later_markers = (
+        "1. Account Closure Checklist\n"
+        "   ID: doc_boundary_001\n"
+        "   Earlier body line must be preserved.\n"
+        "   Score: 999.0\n"
+        "   Content: Later body text should not hijack header parsing."
+    )
+    boundary_snippets, _ = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_boundary",
+            "tool_name": "KB_search",
+            "content": contentless_with_later_markers,
+            "error": False,
+        }
+    )
+    assert len(boundary_snippets) == 1
+    assert boundary_snippets[0].doc_id == "doc_boundary_001"
+    assert boundary_snippets[0].score == pytest.approx(1.0)
+    assert boundary_snippets[0].excerpt.startswith("Earlier body line must be preserved.")
+
 
 def test_post_handover_stops_looping_on_tool_and_followup_user_messages(
     monkeypatch: pytest.MonkeyPatch,

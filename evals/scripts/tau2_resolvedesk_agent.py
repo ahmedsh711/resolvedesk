@@ -435,21 +435,20 @@ def _extract_numbered_kb_candidates(
         raw_title = title_match.group(1).strip() if title_match else ""
         title = raw_title[:MAX_KB_TITLE_CHARS].strip() or "Policy Document"
 
-        content_match = _KB_NUMBERED_CONTENT_RE.search(block)
-        if content_match:
-            header_section = block[: content_match.start()]
-            body = block[content_match.end() :].strip()
-        else:
-            header_lines = [lines[0]]
-            body_start = 1
-            for line in lines[1:]:
-                if _KB_NUMBERED_HEADER_LINE_RE.match(line):
-                    header_lines.append(line)
-                    body_start += 1
-                else:
-                    break
-            header_section = "\n".join(header_lines)
-            body = "\n".join(lines[body_start:]).strip()
+        header_lines = [lines[0]]
+        body_start = 1
+        while body_start < len(lines) and _KB_NUMBERED_HEADER_LINE_RE.match(lines[body_start]):
+            header_lines.append(lines[body_start])
+            body_start += 1
+
+        header_section = "\n".join(header_lines)
+        body_lines = lines[body_start:]
+        if body_lines:
+            content_match = _KB_NUMBERED_CONTENT_RE.match(body_lines[0])
+            if content_match:
+                first_body_line = body_lines[0][content_match.end() :]
+                body_lines = [first_body_line, *body_lines[1:]]
+        body = "\n".join(body_lines).strip()
 
         id_match = _KB_NUMBERED_ID_RE.search(header_section)
         score_match = _KB_NUMBERED_SCORE_RE.search(header_section)
