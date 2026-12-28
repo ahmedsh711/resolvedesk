@@ -7,8 +7,10 @@ on the stdlib and ``resolvedesk_core`` so they can be imported and tested withou
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
+import json
 import math
 import os
 import re
@@ -40,8 +42,12 @@ from resolvedesk_core.ports import (
     PolicyRetriever,
     ToolSpec,
 )
-from resolvedesk_core.prompts import MAX_OBSERVATION_SUMMARY_CHARS
-from resolvedesk_core.state import CaseLimits, CaseState, new_case_state
+from resolvedesk_core.prompts import (
+    DEFAULT_MAX_EVIDENCE_ITEMS,
+    MAX_EVIDENCE_EXCERPT_CHARS,
+    MAX_OBSERVATION_SUMMARY_CHARS,
+)
+from resolvedesk_core.state import CaseLimits, CaseState, EvidenceSnippet, new_case_state
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -54,11 +60,29 @@ DEFAULT_PACE_RPM = 12
 DEFAULT_PACE_TPM = 200_000
 DEFAULT_MAX_429_RETRIES = 6
 DEFAULT_MAX_NETWORK_RETRIES = 3
+DEFAULT_EVAL_MAX_STEPS = 30
+DEFAULT_EVAL_MAX_TOKENS = 200_000
+DEFAULT_EVAL_MAX_SECONDS = 300.0
+DEFAULT_HANDOVER_MESSAGE = "A human specialist will assist you shortly."
+KB_TOOL_NAMES: frozenset[str] = frozenset({"kb_search", "grep"})
+MAX_KB_EVIDENCE_PER_MESSAGE = 6
 _RETRY_BUFFER_SECONDS = 2.0
 _FALLBACK_BACKOFFS: tuple[float, ...] = (15.0, 30.0, 60.0, 60.0, 60.0, 60.0)
 _NETWORK_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 10.0, 20.0)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_KB_DOC_SEP_RE = re.compile(r"(?m)^(?:={3,}|-{3,})\s*$")
+_KB_HEADER_SPLIT_RE = re.compile(
+    r"(?m)^(?=#{2,3}\s+|doc(?:ument)?\s+id\s*:)", re.IGNORECASE
+)
+_KB_DOC_ID_RE = re.compile(r"(?im)^(?:doc(?:ument)?\s*id|id)\s*:\s*(\S[^\n]*)$")
+_KB_TITLE_RE = re.compile(r"(?im)^title\s*:\s*(.+)$")
+_KB_MD_HEADING_RE = re.compile(r"(?m)^#{1,3}\s+(.+)$")
+_KB_SCORE_RE = re.compile(r"(?im)^(?:score|relevance)\s*:\s*([0-9]*\.?[0-9]+)")
+_KB_META_LINE_RE = re.compile(
+    r"(?im)^(?:doc(?:ument)?\s*id|id|title|score|relevance)\s*:\s*.+$"
+)
+_KB_PREAMBLE_RE = re.compile(r"(?is)^\s*(?:found|showing|returned)\s+\d+\b.*:?\s*$")
 
 # Mirrors tau2.domains.banking_knowledge.tools.TransferReasonLiteral verbatim.
 VALID_TRANSFER_REASONS: frozenset[str] = frozenset(
@@ -238,6 +262,301 @@ def event_from_message_dict(message: dict[str, Any]) -> Event:
         )
 
     raise ValueError(f"Unsupported incoming message role for agent event: {role!r}")
+
+
+def _default_eval_limits() -> CaseLimits:
+    return CaseLimits(
+        max_steps=DEFAULT_EVAL_MAX_STEPS,
+        max_tokens=DEFAULT_EVAL_MAX_TOKENS,
+        max_seconds=DEFAULT_EVAL_MAX_SECONDS,
+    )
+
+
+def _short_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def _parse_score(raw: Any, *, fallback: float) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return value if math.isfinite(value) else fallback
+
+
+def _extract_json_kb_candidates(raw_content: str, tool_key: str) -> list[EvidenceSnippet] | None:
+    stripped = raw_content.strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+
+    items: list[Any]
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict):
+        wrapped: list[Any] | None = None
+        for key in ("results", "documents", "passages", "matches", "items", "docs", "data"):
+            value = parsed.get(key)
+            if isinstance(value, list):
+                wrapped = value
+                break
+        if wrapped is not None:
+            items = wrapped
+        elif any(
+            k in parsed for k in ("content", "text", "body", "excerpt", "snippet", "title")
+        ):
+            items = [parsed]
+        else:
+            return None
+    else:
+        return None
+
+    candidates: list[EvidenceSnippet] = []
+    for idx, entry in enumerate(items):
+        fallback_score = round(1.0 / (idx + 1), 4)
+        if isinstance(entry, str):
+            excerpt = entry.strip()[:MAX_EVIDENCE_EXCERPT_CHARS]
+            if not excerpt:
+                continue
+            digest = _short_digest(excerpt)
+            doc_id = f"{tool_key}_{digest}"
+            title = excerpt.splitlines()[0].strip()[:80] or doc_id
+            candidates.append(
+                EvidenceSnippet(
+                    chunk_id=f"{doc_id}#{digest}",
+                    doc_id=doc_id,
+                    title=title,
+                    excerpt=excerpt,
+                    score=fallback_score,
+                )
+            )
+            continue
+
+        if not isinstance(entry, dict):
+            continue
+
+        raw_text = (
+            entry.get("content")
+            or entry.get("text")
+            or entry.get("body")
+            or entry.get("excerpt")
+            or entry.get("snippet")
+            or ""
+        )
+        raw_title = entry.get("title") or entry.get("name") or entry.get("heading") or ""
+        excerpt = str(raw_text).strip()[:MAX_EVIDENCE_EXCERPT_CHARS]
+        title = str(raw_title).strip()
+        if not excerpt:
+            if not title:
+                continue
+            excerpt = title[:MAX_EVIDENCE_EXCERPT_CHARS]
+
+        digest = _short_digest(excerpt)
+        raw_doc_id = entry.get("doc_id") or entry.get("id") or entry.get("document_id") or ""
+        doc_id = str(raw_doc_id).strip() or f"{tool_key}_{digest}"
+        if not title:
+            title = doc_id
+        raw_chunk_id = entry.get("chunk_id") or ""
+        chunk_id = str(raw_chunk_id).strip() or f"{doc_id}#{digest}"
+        score = _parse_score(entry.get("score"), fallback=fallback_score)
+
+        candidates.append(
+            EvidenceSnippet(
+                chunk_id=chunk_id,
+                doc_id=doc_id,
+                title=title,
+                excerpt=excerpt,
+                score=score,
+            )
+        )
+    return candidates
+
+
+def _split_kb_text_blocks(raw_content: str) -> list[str]:
+    text = raw_content.strip()
+    if not text:
+        return []
+
+    first_pass = [part.strip() for part in _KB_DOC_SEP_RE.split(text) if part.strip()]
+    blocks: list[str] = []
+    for part in first_pass:
+        subparts = [sub.strip() for sub in _KB_HEADER_SPLIT_RE.split(part) if sub.strip()]
+        if len(subparts) > 1:
+            blocks.extend(subparts)
+        else:
+            blocks.append(part)
+
+    if len(blocks) > 1:
+        filtered = [b for b in blocks if not _KB_PREAMBLE_RE.match(b)]
+        if filtered:
+            blocks = filtered
+
+    if len(blocks) == 1 and len(blocks[0]) > MAX_EVIDENCE_EXCERPT_CHARS:
+        chunked = _chunk_policy_text(blocks[0], max_chars=MAX_EVIDENCE_EXCERPT_CHARS)
+        if len(chunked) > 1:
+            return chunked
+
+    return blocks
+
+
+def _extract_text_kb_candidates(raw_content: str, tool_key: str) -> list[EvidenceSnippet]:
+    blocks = _split_kb_text_blocks(raw_content)
+    candidates: list[EvidenceSnippet] = []
+    for idx, block in enumerate(blocks):
+        doc_match = _KB_DOC_ID_RE.search(block)
+        title_match = _KB_TITLE_RE.search(block)
+        md_match = _KB_MD_HEADING_RE.search(block)
+        score_match = _KB_SCORE_RE.search(block)
+
+        body_lines = [
+            line
+            for line in block.splitlines()
+            if not _KB_META_LINE_RE.match(line.strip())
+        ]
+        cleaned_body = "\n".join(body_lines).strip()
+        excerpt_source = cleaned_body or block
+        excerpt = excerpt_source[:MAX_EVIDENCE_EXCERPT_CHARS].strip()
+        if not excerpt:
+            continue
+
+        digest = _short_digest(excerpt)
+        doc_id = doc_match.group(1).strip() if doc_match else f"{tool_key}_{digest}"
+        if title_match:
+            title = title_match.group(1).strip()
+        elif md_match:
+            title = md_match.group(1).strip()
+        else:
+            first_line = excerpt.splitlines()[0].strip()
+            title = first_line[:80] if first_line else doc_id
+
+        fallback_score = round(1.0 / (idx + 1), 4)
+        score = _parse_score(
+            score_match.group(1) if score_match else None,
+            fallback=fallback_score,
+        )
+        candidates.append(
+            EvidenceSnippet(
+                chunk_id=f"{doc_id}#{digest}",
+                doc_id=doc_id,
+                title=title,
+                excerpt=excerpt,
+                score=score,
+            )
+        )
+    return candidates
+
+
+def extract_kb_evidence_from_tool_message(
+    message_dict: dict[str, Any],
+) -> tuple[list[EvidenceSnippet], str]:
+    """Extract up to 6 bounded KB EvidenceSnippets and a concise summary from a tool message."""
+    if message_dict.get("role") != "tool":
+        return [], ""
+
+    raw_items = message_dict.get("tool_messages")
+    items: list[dict[str, Any]]
+    if isinstance(raw_items, list):
+        items = [item for item in raw_items if isinstance(item, dict)]
+    else:
+        items = [message_dict]
+
+    kb_labels: list[str] = []
+    non_kb_parts: list[str] = []
+    snippets: list[EvidenceSnippet] = []
+    seen_chunk_ids: set[str] = set()
+    seen_doc_ids: set[str] = set()
+    saw_ok_kb_tool = False
+    empty_kb_notes: list[str] = []
+
+    for item in items:
+        label = str(item.get("tool_name") or item.get("name") or "").strip()
+        tool_key = label.lower()
+        is_error = bool(item.get("error", False))
+        content = "" if item.get("content") is None else str(item.get("content"))
+
+        if tool_key not in KB_TOOL_NAMES:
+            if label or content:
+                non_kb_parts.append(_format_single_tool_summary(item))
+            continue
+
+        if is_error:
+            continue
+
+        saw_ok_kb_tool = True
+        if label and label not in kb_labels:
+            kb_labels.append(label)
+
+        if not content.strip():
+            continue
+
+        if len(snippets) >= MAX_KB_EVIDENCE_PER_MESSAGE:
+            continue
+
+        parsed = _extract_json_kb_candidates(content, tool_key)
+        candidates = (
+            parsed if parsed is not None else _extract_text_kb_candidates(content, tool_key)
+        )
+        if not candidates:
+            empty_kb_notes.append(content.strip()[:120])
+            continue
+
+        for snippet in candidates:
+            if len(snippets) >= MAX_KB_EVIDENCE_PER_MESSAGE:
+                break
+            if snippet.chunk_id in seen_chunk_ids or snippet.doc_id in seen_doc_ids:
+                continue
+            seen_chunk_ids.add(snippet.chunk_id)
+            seen_doc_ids.add(snippet.doc_id)
+            snippets.append(snippet)
+
+    if not saw_ok_kb_tool:
+        return [], ""
+
+    kb_label = ",".join(kb_labels) if kb_labels else "KB_search"
+    if snippets:
+        titles = ", ".join(s.title[:60] for s in snippets)
+        summary = f"{kb_label} returned {len(snippets)} passages: {titles}"
+    elif empty_kb_notes:
+        summary = f"{kb_label} returned 0 passages: {empty_kb_notes[0]}"
+    else:
+        summary = f"{kb_label} returned 0 passages."
+
+    if non_kb_parts:
+        extra = "; ".join(non_kb_parts)
+        remaining = MAX_OBSERVATION_SUMMARY_CHARS - len(summary) - 3
+        if remaining > 0:
+            summary = f"{summary} | {extra[:remaining]}"
+
+    return snippets, summary[:MAX_OBSERVATION_SUMMARY_CHARS]
+
+
+def _merge_case_evidence(
+    existing: Sequence[EvidenceSnippet],
+    incoming: Sequence[EvidenceSnippet],
+    existing_ids: Sequence[str],
+    *,
+    max_items: int = DEFAULT_MAX_EVIDENCE_ITEMS,
+) -> tuple[list[EvidenceSnippet], list[str]]:
+    merged_by_chunk: dict[str, EvidenceSnippet] = {}
+    for snippet in incoming:
+        merged_by_chunk[snippet.chunk_id] = snippet
+    for snippet in existing:
+        if snippet.chunk_id not in merged_by_chunk:
+            merged_by_chunk[snippet.chunk_id] = snippet
+
+    bounded = list(merged_by_chunk.values())[:max_items] if max_items > 0 else []
+    dedup_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for cid in [*existing_ids, *(s.chunk_id for s in incoming)]:
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            dedup_ids.append(cid)
+    return bounded, dedup_ids
 
 
 def _tokenize(text: str) -> list[str]:
@@ -611,6 +930,8 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
 
         case_state_json: str
         call_id_to_name: dict[str, str] = Field(default_factory=dict)
+        handover_completed: bool = False
+        handover_customer_message: str = ""
 
     class Tau2ResolveDeskAgent(HalfDuplexAgent[Tau2ResolveDeskState]):  # type: ignore[misc]
         """HalfDuplexAgent wrapping the production ResolveDeskAgentCore."""
@@ -652,11 +973,12 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
             else:
                 active_clock = time.monotonic
 
+            effective_limits = limits if limits is not None else _default_eval_limits()
             self._core = ResolveDeskAgentCore(
                 model=model,
                 tools=tool_specs,
                 retriever=effective_retriever,
-                limits=limits,
+                limits=effective_limits,
                 clock=active_clock,
             )
 
@@ -720,9 +1042,41 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
         def generate_next_message(
             self, message: Any, state: Tau2ResolveDeskState
         ) -> tuple[Any, Tau2ResolveDeskState]:
+            if state.handover_completed:
+                terminal_message = state.handover_customer_message or DEFAULT_HANDOVER_MESSAGE
+                return (
+                    AssistantMessage(
+                        role="assistant",
+                        content=terminal_message,
+                        tool_calls=None,
+                    ),
+                    state,
+                )
+
             case_state = CaseState.model_validate_json(state.case_state_json)
             call_map = dict(state.call_id_to_name)
-            event = event_from_message_dict(self._to_message_dict(message, call_map))
+            message_dict = self._to_message_dict(message, call_map)
+            event = event_from_message_dict(message_dict)
+
+            if isinstance(event, ToolResultEvent):
+                new_snippets, concise_summary = extract_kb_evidence_from_tool_message(
+                    message_dict
+                )
+                if new_snippets:
+                    merged_evidence, merged_ids = _merge_case_evidence(
+                        case_state.evidence,
+                        new_snippets,
+                        case_state.evidence_ids,
+                        max_items=DEFAULT_MAX_EVIDENCE_ITEMS,
+                    )
+                    case_state = case_state.model_copy(
+                        update={
+                            "evidence": merged_evidence,
+                            "evidence_ids": merged_ids,
+                        }
+                    )
+                if concise_summary:
+                    event = event.model_copy(update={"summary": concise_summary})
 
             decision, updated_case_state = self._core.step(case_state, event)
             payload = decision_to_payload(
@@ -746,6 +1100,14 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
                 for tc in tool_calls:
                     call_map[tc.id] = tc.name
 
+            handover_completed: bool = state.handover_completed
+            handover_customer_message: str = state.handover_customer_message
+            if isinstance(decision, HandoverDecision) and any(
+                tc.name == TRANSFER_TOOL_NAME for tc in (tool_calls or [])
+            ):
+                handover_completed = True
+                handover_customer_message = decision.customer_message
+
             assistant_message = AssistantMessage(
                 role="assistant",
                 content=payload.get("content"),
@@ -754,6 +1116,8 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
             next_state = Tau2ResolveDeskState(
                 case_state_json=updated_case_state.model_dump_json(),
                 call_id_to_name=call_map,
+                handover_completed=handover_completed,
+                handover_customer_message=handover_customer_message,
             )
             return assistant_message, next_state
 
@@ -763,6 +1127,8 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
 def create_resolvedesk_agent(tools: list[Any], domain_policy: str, **kwargs: Any) -> Any:
     """Factory registered under 'resolvedesk' in the tau2 registry."""
     agent_cls, _ = build_tau2_agent_class()
+    limits = kwargs.get("limits")
+    effective_limits = limits if limits is not None else _default_eval_limits()
     return agent_cls(
         tools=tools,
         domain_policy=domain_policy,
@@ -770,7 +1136,7 @@ def create_resolvedesk_agent(tools: list[Any], domain_policy: str, **kwargs: Any
         llm_args=kwargs.get("llm_args"),
         model=kwargs.get("model"),
         retriever=kwargs.get("retriever"),
-        limits=kwargs.get("limits"),
+        limits=effective_limits,
         additional_stop_tool_names=kwargs.get("additional_stop_tool_names", frozenset()),
     )
 
