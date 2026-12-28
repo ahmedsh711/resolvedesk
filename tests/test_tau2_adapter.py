@@ -25,6 +25,7 @@ from resolvedesk_core.ports import (
     PolicyRetriever,
     ToolSpec,
 )
+from resolvedesk_core.prompts import MAX_EVIDENCE_EXCERPT_CHARS
 from resolvedesk_core.state import CaseLimits, new_case_state
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1011,7 +1012,7 @@ def test_extract_kb_evidence_from_plaintext_30kb_output() -> None:
         assert snippet.doc_id == f"doc_{idx}"
         assert snippet.title == f"Banking Policy Section {idx}"
         assert snippet.chunk_id
-        assert 0 < len(snippet.excerpt) <= 500
+        assert len(snippet.excerpt) == MAX_EVIDENCE_EXCERPT_CHARS
         assert isinstance(snippet.score, float)
     assert 0 < len(summary) <= 600
     assert "KB_search returned 6 passages:" in summary
@@ -1028,19 +1029,19 @@ def test_extract_kb_evidence_from_headings_and_unstructured_blob() -> None:
         {"role": "tool", "id": "c1", "tool_name": "grep", "content": md_output, "error": False}
     )
     assert len(snippets) == 6
-    assert all(0 < len(s.excerpt) <= 500 for s in snippets)
+    assert all(0 < len(s.excerpt) <= MAX_EVIDENCE_EXCERPT_CHARS for s in snippets)
     assert all(s.chunk_id and s.doc_id and s.title for s in snippets)
     assert "grep returned 6 passages:" in summary
     assert len(summary) <= 600
 
     # Single giant blob with no separators falls back to chunking.
-    blob = "\n\n".join(f"Paragraph {idx}: " + ("policy text " * 35) for idx in range(10))
+    blob = "\n\n".join(f"Paragraph {idx}: " + ("policy text " * 70) for idx in range(20))
     blob_snippets, blob_summary = adapter.extract_kb_evidence_from_tool_message(
         {"role": "tool", "id": "c2", "tool_name": "kb_search", "content": blob, "error": False}
     )
     assert len(blob_snippets) == 6
     assert len({s.chunk_id for s in blob_snippets}) == 6
-    assert all(0 < len(s.excerpt) <= 500 for s in blob_snippets)
+    assert all(0 < len(s.excerpt) <= MAX_EVIDENCE_EXCERPT_CHARS for s in blob_snippets)
     assert len(blob_summary) <= 600
 
 
@@ -1080,7 +1081,7 @@ def test_extract_kb_evidence_from_json_and_multi_tool_message() -> None:
     assert len(snippets) == 6
     assert [s.doc_id for s in snippets] == [f"jdoc_{i}" for i in range(6)]
     assert snippets[0].score == pytest.approx(0.95)
-    assert all(len(s.excerpt) <= 500 for s in snippets)
+    assert all(len(s.excerpt) == MAX_EVIDENCE_EXCERPT_CHARS for s in snippets)
     assert len(summary) <= 600
     assert "KB_search returned 6 passages:" in summary
 
@@ -1240,7 +1241,8 @@ def test_extract_kb_evidence_from_tau2_numbered_multi_doc_output() -> None:
     assert snippets[0].score == pytest.approx(14.2051)
     assert snippets[1].score == pytest.approx(12.0317)
     assert snippets[2].score == pytest.approx(9.5)
-    assert all(0 < len(s.excerpt) <= 500 for s in snippets)
+    assert all(0 < len(s.excerpt) <= MAX_EVIDENCE_EXCERPT_CHARS for s in snippets)
+    assert len(snippets[0].excerpt) == MAX_EVIDENCE_EXCERPT_CHARS
     assert "Green Account checking FAQ." in snippets[0].excerpt
     assert "Step 1: Verify customer identity." in snippets[1].excerpt
     assert "Standard replacement arrives in 5 to 7 business days." in snippets[2].excerpt

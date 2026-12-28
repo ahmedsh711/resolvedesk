@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import os
-from typing import Literal
+from collections.abc import Mapping
+from typing import Any, Literal, Protocol, cast
 
 from fastapi import FastAPI
 from resolvedesk_bank import Base, create_bank_engine, create_session_factory
@@ -16,6 +18,57 @@ from resolvedesk_api.tracing import create_tracer_from_env
 
 _DEFAULT_DATABASE_URL = "sqlite:///./resolvedesk_local.db"
 _DEFAULT_CORS_ORIGINS = ("http://localhost:3000", "http://127.0.0.1:3000")
+
+
+class SsmParameterClient(Protocol):
+    """Minimal protocol for AWS SSM Parameter Store client lookups."""
+
+    def get_parameter(self, *, Name: str, WithDecryption: bool = True) -> dict[str, Any]: ...
+
+
+def resolve_database_url(
+    *,
+    environ: Mapping[str, str] | None = None,
+    ssm_client: SsmParameterClient | None = None,
+) -> str:
+    """Resolve the database URL from env vars, optional SSM parameter, or local SQLite default."""
+    env = os.environ if environ is None else environ
+
+    direct_url = env.get("DATABASE_URL", "").strip()
+    if direct_url:
+        return direct_url
+
+    param_name = env.get("DATABASE_URL_PARAM_NAME", "").strip()
+    if not param_name:
+        return _DEFAULT_DATABASE_URL
+
+    region = (env.get("AWS_REGION") or "").strip() or (
+        env.get("AWS_DEFAULT_REGION") or ""
+    ).strip() or None
+
+    try:
+        if ssm_client is None:
+            boto3_module = importlib.import_module("boto3")
+            client_kwargs: dict[str, Any] = {}
+            if region is not None:
+                client_kwargs["region_name"] = region
+            client = cast(SsmParameterClient, boto3_module.client("ssm", **client_kwargs))
+        else:
+            client = ssm_client
+        response = client.get_parameter(Name=param_name, WithDecryption=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to fetch database URL from SSM parameter {param_name!r} "
+            f"({type(exc).__name__})"
+        ) from None
+
+    parameter = response.get("Parameter") if isinstance(response, Mapping) else None
+    raw_value = parameter.get("Value") if isinstance(parameter, Mapping) else None
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise RuntimeError(
+            f"SSM parameter {param_name!r} returned a missing or blank Value (ValueError)"
+        )
+    return raw_value.strip()
 
 
 def _parse_bool_env(name: str, *, default: bool = False) -> bool:
@@ -66,9 +119,7 @@ def _build_engine(database_url: str) -> Engine:
 
 def create_app_from_env() -> FastAPI:
     """Construct the ResolveDesk FastAPI app from environment variables."""
-    database_url = os.environ.get("DATABASE_URL", _DEFAULT_DATABASE_URL).strip()
-    if not database_url:
-        database_url = _DEFAULT_DATABASE_URL
+    database_url = resolve_database_url()
 
     enable_local_auth = _parse_bool_env("RESOLVEDESK_LOCAL_AUTH", default=False)
     seed_demo = _parse_bool_env("RESOLVEDESK_SEED_DEMO", default=False)
