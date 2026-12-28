@@ -137,20 +137,38 @@ def test_mask_ssn_and_iban() -> None:
 
 
 @pytest.mark.parametrize(
-    "secret",
+    "iban",
     [
-        "Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig",
-        "AIza" + "SyDummyKeyMaterial1234567890",
-        "AQ." + "AbCdEfGhIjKlMnOpQrSt1234",
-        "sk-" + "dummySecretValue1234567890",
-        "key=super_secret_query_val",
-        "api_key=another_secret_val",
+        "GB82 WEST 1234 5698 7654 32",
+        "DE89 3704 0044 0532 0130 00",
+        "FR14 2004 1010 0505 0001 3M02 606",
     ],
 )
-def test_mask_secrets_and_tokens(secret: str) -> None:
+def test_mask_spaced_iban(iban: str) -> None:
+    masked = mask_pii_text(f"IBAN {iban} END")
+    assert masked == "IBAN <BANK_ACCOUNT> END"
+    assert not any(ch.isdigit() for ch in masked)
+
+
+@pytest.mark.parametrize(
+    ("secret", "raw_fragment"),
+    [
+        ("Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig", "eyJhbGciOiJSUzI1NiJ9.payload.sig"),
+        ("Basic dXNlcjpzZWNyZXQ=", "dXNlcjpzZWNyZXQ="),
+        ("pk-" + "lf-dummyPublicToken1234", "dummyPublicToken1234"),
+        ("sk-" + "lf-dummyPrivateToken1234", "dummyPrivateToken1234"),
+        ("AIza" + "SyDummy" + "1234" * 5, "1234" * 5),
+        ("AQ." + "AbCdEfGhIjKlMnOpQrSt1234", "AbCdEfGhIjKlMnOpQrSt1234"),
+        ("sk-" + "dummySecretValue1234567890", "dummySecretValue1234567890"),
+        ("key=super_secret_query_val", "super_secret_query_val"),
+        ("api_key=another_secret_val", "another_secret_val"),
+        ('key="quoted secret value"', "quoted secret value"),
+        ("api_key='single quoted secret'", "single quoted secret"),
+    ],
+)
+def test_mask_secrets_and_tokens(secret: str, raw_fragment: str) -> None:
     masked = mask_pii_text(f"Header: {secret} done")
-    raw_value = secret.split("=", 1)[-1].split(" ", 1)[-1]
-    assert raw_value not in masked
+    assert raw_fragment not in masked
     assert "<SECRET>" in masked
 
 
@@ -356,15 +374,22 @@ def test_langfuse_tracer_masks_entire_payload_before_emit() -> None:
     assert obs.kwargs["trace_context"] == {"trace_id": "0123456789abcdef0123456789abcdef"}
 
 
-def test_langfuse_tracer_swallows_sdk_errors() -> None:
+def test_langfuse_tracer_swallows_sdk_errors(caplog: pytest.LogCaptureFixture) -> None:
+    basic_token = "dXNlcjp" + "zZWNyZXQ="
+    auth_header = f"Basic {basic_token}"
+    pk_key = "pk-" + "lf-shouldNotAppearInLogs"
     fake = _FakeLangfuseClient(
-        raise_on_start=RuntimeError("network down sk-secretValue123456789012"),
-        raise_on_flush=RuntimeError("flush timeout"),
+        raise_on_start=RuntimeError(f"network down {auth_header} {pk_key} Maya Carter"),
+        raise_on_flush=RuntimeError(f"flush timeout {auth_header}"),
     )
     tracer = LangfuseCaseTracer(client=fake, sample_rate=1.0)
-    tracer.record_case_turn(_sample_record(), known_names=["Maya Carter"])
-    tracer.flush()
+    with caplog.at_level("WARNING", logger="resolvedesk_api.tracing"):
+        tracer.record_case_turn(_sample_record(), known_names=["Maya Carter"])
+        tracer.flush()
     assert fake.flush_calls == 1
+    assert "RuntimeError" in caplog.text
+    for forbidden in (auth_header, basic_token, pk_key, "Maya Carter", "network down"):
+        assert forbidden not in caplog.text
 
 
 def test_langfuse_tracer_derives_valid_otel_trace_id_for_non_hex_id() -> None:
@@ -431,6 +456,11 @@ def test_create_tracer_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     tracer = create_tracer_from_env()
     assert isinstance(tracer, LangfuseCaseTracer)
     tracer.record_case_turn(_sample_record())
+
+    monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "not-a-number-secret")
+    with pytest.raises(ValueError) as exc_info:
+        create_tracer_from_env()
+    assert "not-a-number-secret" not in str(exc_info.value)
 
     monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "1.5")
     with pytest.raises(ValueError):

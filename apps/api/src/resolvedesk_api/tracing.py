@@ -14,7 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from resolvedesk_api.pii_masking import mask_pii_payload, mask_pii_text
+from resolvedesk_api.pii_masking import mask_pii_payload
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +98,7 @@ class InMemoryCaseTracer:
         known_emails: Sequence[str] = (),
     ) -> None:
         masked: dict[str, Any] = mask_pii_payload(
-            record.model_dump(mode="python"),
+            record.model_dump(mode="json"),
             known_names=known_names,
             known_emails=known_emails,
         )
@@ -151,7 +151,7 @@ class LangfuseCaseTracer:
                         kwargs["base_url"] = clean_host
                     self._client = Langfuse(**kwargs)
                 except Exception as exc:
-                    logger.warning("Langfuse client init failed: %s", mask_pii_text(str(exc)))
+                    logger.warning("Langfuse client init failed: %s", type(exc).__name__)
                     self._client = None
 
     def record_case_turn(
@@ -167,7 +167,7 @@ class LangfuseCaseTracer:
             return
 
         masked: dict[str, Any] = mask_pii_payload(
-            record.model_dump(mode="python"),
+            record.model_dump(mode="json"),
             known_names=known_names,
             known_emails=known_emails,
         )
@@ -206,14 +206,7 @@ class LangfuseCaseTracer:
                 child.end()
             root_span.end()
         except Exception as exc:
-            logger.warning(
-                "Langfuse trace emit failed: %s",
-                mask_pii_text(
-                    str(exc),
-                    known_names=known_names,
-                    known_emails=known_emails,
-                ),
-            )
+            logger.warning("Langfuse trace emit failed: %s", type(exc).__name__)
 
     def flush(self) -> None:
         if self._client is None:
@@ -221,7 +214,7 @@ class LangfuseCaseTracer:
         try:
             self._client.flush()
         except Exception as exc:
-            logger.warning("Langfuse flush failed: %s", mask_pii_text(str(exc)))
+            logger.warning("Langfuse flush failed: %s", type(exc).__name__)
 
 
 def create_tracer_from_env() -> CaseTracer:
@@ -233,7 +226,9 @@ def create_tracer_from_env() -> CaseTracer:
         try:
             parsed = float(raw_rate)
         except ValueError as exc:
-            raise ValueError(f"Invalid LANGFUSE_SAMPLE_RATE: {raw_rate!r}") from exc
+            raise ValueError(
+                "LANGFUSE_SAMPLE_RATE must be a finite float between 0.0 and 1.0"
+            ) from exc
         sample_rate = _validate_sample_rate(parsed)
 
     return LangfuseCaseTracer(

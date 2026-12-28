@@ -21,16 +21,20 @@ _OPERATORS: dict[str, OperatorConfig] = {
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bBearer\s+[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE),
+    re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{8,}", re.IGNORECASE),
+    re.compile(r"\b(?:pk|sk)-lf-[A-Za-z0-9_-]+"),
     re.compile(r"\bAIza[A-Za-z0-9_-]{20,}"),
     re.compile(r"\bAQ\.[A-Za-z0-9_-]{12,}|\bAQ[A-Za-z0-9_-]{20,}"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?i)\b(?:api_)?key=[^&\s\"'<>\\,;)]+"),
+    re.compile(r"""(?i)\b(?:api_)?key=(?:"[^"]*"|'[^']*'|[^&\s"'<>\\,;)]+)"""),
 )
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
+_IBAN_RE = re.compile(
+    r"\b[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: (?=[A-Z0-9]*\d)[A-Z0-9]{1,4})?)\b"
+)
 _CARD_CANDIDATE_RE = re.compile(r"(?<![\dA-Za-z])(?:\d[ -]?){12,18}\d(?![\dA-Za-z])")
 _PHONE_PATTERNS: tuple[tuple[re.Pattern[str], int, int], ...] = (
     (re.compile(r"(?<!\w)\+\d{1,3}(?:[\s.-]?\(?\d{1,4}\)?){2,5}(?!\w)"), 7, 15),
@@ -156,7 +160,9 @@ def _detect_entities(
         results.append(RecognizerResult("US_SSN", match.start(), match.end(), 0.95))
 
     for match in _IBAN_RE.finditer(text):
-        results.append(RecognizerResult("BANK_ACCOUNT", match.start(), match.end(), 0.95))
+        compact_len = len(match.group(0).replace(" ", ""))
+        if 15 <= compact_len <= 34:
+            results.append(RecognizerResult("BANK_ACCOUNT", match.start(), match.end(), 0.95))
 
     for match in _CARD_CANDIDATE_RE.finditer(text):
         digits = _digit_count(match.group(0))
