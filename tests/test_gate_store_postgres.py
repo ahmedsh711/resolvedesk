@@ -181,7 +181,8 @@ def pg_engine(postgres_url: str) -> Iterator[Engine]:
             conn.execute(
                 text(
                     "TRUNCATE TABLE handovers, proposed_actions, confirmations, "
-                    "idempotency_records, disputes, transactions, cards, accounts, customers"
+                    "idempotency_records, disputes, transactions, cards, accounts, customers "
+                    "CASCADE"
                 )
             )
         _seed_bank_data(engine)
