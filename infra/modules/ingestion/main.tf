@@ -232,10 +232,16 @@ resource "aws_lambda_function" "ingestion" {
   memory_size   = var.memory_size
   timeout       = var.timeout
 
+  image_config {
+    entry_point = ["/app/.venv/bin/python", "-m", "awslambdaric"]
+    command     = ["resolvedesk_api.ingestion_handler.lambda_handler"]
+  }
+
   environment {
     variables = {
       POLICY_BUCKET_NAME      = aws_s3_bucket.policies.id
       DATABASE_URL_PARAM_NAME = var.database_url_param_name
+      FASTEMBED_CACHE_PATH    = "/tmp/fastembed_cache"
     }
   }
 
@@ -246,7 +252,8 @@ resource "aws_lambda_function" "ingestion" {
 }
 
 resource "aws_lambda_event_source_mapping" "ingestion" {
-  event_source_arn = aws_sqs_queue.ingestion.arn
-  function_name    = aws_lambda_function.ingestion.arn
-  batch_size       = 1
+  event_source_arn        = aws_sqs_queue.ingestion.arn
+  function_name           = aws_lambda_function.ingestion.arn
+  batch_size              = 1
+  function_response_types = ["ReportBatchItemFailures"]
 }
