@@ -43,3 +43,9 @@ variable "existing_oidc_provider_arn" {
   type        = string
   default     = ""
 }
+
+variable "ecr_repository_name" {
+  description = "Shared immutable ECR repository name for API container images."
+  type        = string
+  default     = "resolvedesk-api"
+}

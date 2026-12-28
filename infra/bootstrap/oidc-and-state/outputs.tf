@@ -22,3 +22,13 @@ output "plan_role_arn" {
   description = "ARN of the IAM role assumed by GitHub Actions for pull request plans."
   value       = aws_iam_role.github_plan.arn
 }
+
+output "ecr_repository_name" {
+  description = "Name of the shared ECR repository for API container images."
+  value       = aws_ecr_repository.api.name
+}
+
+output "ecr_repository_url" {
+  description = "URL of the shared ECR repository for API container images."
+  value       = aws_ecr_repository.api.repository_url
+}
