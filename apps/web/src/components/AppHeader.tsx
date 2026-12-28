@@ -21,7 +21,7 @@ function isActiveRoute(pathname: string, href: string): boolean {
 
 export function AppHeader() {
   const pathname = usePathname() || "/";
-  const { session, activePresetKey, authLoading, authError, selectDevPreset, clearSession, clearAuthError } =
+  const { session, activePresetKey, authLoading, authError, selectDevPreset, signOut, clearAuthError } =
     useAuth();
 
   return (
@@ -110,7 +110,7 @@ export function AppHeader() {
               </span>
               <button
                 type="button"
-                onClick={clearSession}
+                onClick={signOut}
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
               >
                 Sign out

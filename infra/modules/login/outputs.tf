@@ -13,6 +13,11 @@ output "client_id" {
   value       = aws_cognito_user_pool_client.web.id
 }
 
+output "cognito_domain_url" {
+  description = "HTTPS base URL for the Cognito Hosted UI domain."
+  value       = "https://${aws_cognito_user_pool_domain.this.domain}.auth.${data.aws_region.current.region}.amazoncognito.com"
+}
+
 output "groups" {
   description = "Cognito role groups created for ResolveDesk."
   value = [

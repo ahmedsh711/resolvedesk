@@ -1,3 +1,7 @@
+data "aws_caller_identity" "current" {}
+
+data "aws_region" "current" {}
+
 resource "aws_cognito_user_pool" "this" {
   name                     = "${var.name_prefix}-users"
   username_attributes      = ["email"]
@@ -60,6 +64,11 @@ resource "aws_cognito_user_pool_client" "web" {
     "ALLOW_USER_SRP_AUTH",
     "ALLOW_REFRESH_TOKEN_AUTH",
   ]
+}
+
+resource "aws_cognito_user_pool_domain" "this" {
+  domain       = var.domain_prefix != "" ? var.domain_prefix : "${var.name_prefix}-${data.aws_caller_identity.current.account_id}"
+  user_pool_id = aws_cognito_user_pool.this.id
 }
 
 resource "aws_cognito_user_group" "customer" {

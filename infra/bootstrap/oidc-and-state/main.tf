@@ -297,6 +297,7 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
     effect = "Allow"
     actions = [
       "cognito-idp:CreateUserPool",
+      "cognito-idp:DescribeUserPoolDomain",
       "cognito-idp:ListUserPools",
     ]
     resources = ["*"]
@@ -308,9 +309,11 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
     actions = [
       "cognito-idp:CreateGroup",
       "cognito-idp:CreateUserPoolClient",
+      "cognito-idp:CreateUserPoolDomain",
       "cognito-idp:DeleteGroup",
       "cognito-idp:DeleteUserPool",
       "cognito-idp:DeleteUserPoolClient",
+      "cognito-idp:DeleteUserPoolDomain",
       "cognito-idp:DescribeUserPool",
       "cognito-idp:DescribeUserPoolClient",
       "cognito-idp:GetGroup",
