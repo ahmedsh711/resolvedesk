@@ -6,11 +6,20 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 
 import { ApiClientError, mintDevToken } from "@/lib/api";
+import {
+  buildCognitoLogoutUrl,
+  clearCognitoSessionMarker,
+  completeCognitoCallback,
+  isCognitoConfigured,
+  isCognitoSessionActive,
+  startCognitoLogin,
+} from "@/lib/cognito";
 import type { AuthSession, Role } from "@/lib/types";
 
 export const IS_LOCAL_AUTH = process.env.NEXT_PUBLIC_LOCAL_AUTH === "1";
@@ -67,7 +76,10 @@ interface AuthContextValue {
   authLoading: boolean;
   authError: ApiClientError | { message: string; code?: string; traceId?: string } | null;
   activePresetKey: string | null;
+  cognitoConfigured: boolean;
   selectDevPreset: (preset: DevPreset) => Promise<void>;
+  signInWithCognito: () => Promise<void>;
+  signOut: () => void;
   setManualToken: (token: string, role: Role, customerId?: string) => void;
   clearSession: () => void;
   clearAuthError: () => void;
@@ -131,6 +143,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authError, setAuthError] = useState<
     ApiClientError | { message: string; code?: string; traceId?: string } | null
   >(null);
+  const callbackHandledRef = useRef(false);
+  const cognitoConfigured = !IS_LOCAL_AUTH && isCognitoConfigured();
 
   const selectDevPreset = useCallback(async (preset: DevPreset) => {
     if (process.env.NEXT_PUBLIC_LOCAL_AUTH !== "1") return;
@@ -165,6 +179,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!IS_LOCAL_AUTH && typeof window !== "undefined") {
+      if (callbackHandledRef.current) return;
+      const search = window.location.search;
+      const params = new URLSearchParams(search);
+      const hasAuthCallback = params.has("code") || params.has("error");
+      if (hasAuthCallback) {
+        callbackHandledRef.current = true;
+        setAuthLoading(true);
+        setAuthError(null);
+        const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+        window.history.replaceState(null, "", cleanUrl);
+
+        void (async () => {
+          try {
+            const nextSession = await completeCognitoCallback(search);
+            if (nextSession) {
+              setSession(nextSession);
+              writeStoredSession(nextSession);
+            }
+          } catch (err) {
+            clearCognitoSessionMarker();
+            setAuthError({
+              message: err instanceof Error ? err.message : "Cognito sign-in failed.",
+              code: "cognito_callback_error",
+              traceId: "client-auth-error",
+            });
+          } finally {
+            setAuthLoading(false);
+            setReady(true);
+          }
+        })();
+        return;
+      }
+    }
+
     const stored = readStoredSession();
     if (stored) {
       setSession(stored);
@@ -172,6 +221,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
     setReady(true);
+  }, []);
+
+  const signInWithCognito = useCallback(async () => {
+    if (IS_LOCAL_AUTH) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const authorizeUrl = await startCognitoLogin();
+      window.location.assign(authorizeUrl);
+    } catch (err) {
+      setAuthLoading(false);
+      setAuthError({
+        message: err instanceof Error ? err.message : "Unable to start Cognito sign-in.",
+        code: "cognito_login_error",
+        traceId: "client-auth-error",
+      });
+    }
   }, []);
 
   const setManualToken = useCallback((token: string, role: Role, customerId?: string) => {
@@ -194,15 +260,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           ? `Customer (${customerId.trim()})`
           : role.charAt(0).toUpperCase() + role.slice(1),
     };
+    clearCognitoSessionMarker();
     setAuthError(null);
     setSession(nextSession);
     writeStoredSession(nextSession);
   }, []);
 
   const clearSession = useCallback(() => {
+    clearCognitoSessionMarker();
     setSession(null);
     writeStoredSession(null);
     setAuthError(null);
+  }, []);
+
+  const signOut = useCallback(() => {
+    const wasCognito = !IS_LOCAL_AUTH && isCognitoSessionActive();
+    clearCognitoSessionMarker();
+    setSession(null);
+    writeStoredSession(null);
+    setAuthError(null);
+    if (wasCognito) {
+      const logoutUrl = buildCognitoLogoutUrl();
+      if (logoutUrl) {
+        window.location.assign(logoutUrl);
+      }
+    }
   }, []);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
@@ -214,7 +296,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authLoading,
       authError,
       activePresetKey: matchPresetKey(session),
+      cognitoConfigured,
       selectDevPreset,
+      signInWithCognito,
+      signOut,
       setManualToken,
       clearSession,
       clearAuthError,
@@ -224,7 +309,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ready,
       authLoading,
       authError,
+      cognitoConfigured,
       selectDevPreset,
+      signInWithCognito,
+      signOut,
       setManualToken,
       clearSession,
       clearAuthError,

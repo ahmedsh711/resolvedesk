@@ -23,3 +23,9 @@ variable "mfa_configuration" {
     error_message = "mfa_configuration must be OFF, OPTIONAL, or ON."
   }
 }
+
+variable "domain_prefix" {
+  description = "Optional custom Cognito Hosted UI domain prefix."
+  type        = string
+  default     = ""
+}

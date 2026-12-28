@@ -239,6 +239,8 @@ jobs:
           if [ -z "${cf_dist_id}" ]; then
             cf_dist_id="$(terraform -chdir=infra/envs/dev output -raw cloudfront_distribution_id 2>/dev/null || true)"
           fi
+          cognito_domain_url="$(terraform -chdir=infra/envs/dev output -raw cognito_domain_url 2>/dev/null || true)"
+          cognito_client_id="$(terraform -chdir=infra/envs/dev output -raw cognito_client_id 2>/dev/null || true)"
           if [ -z "${api_url}" ] || [ -z "${site_bucket}" ] || [ -z "${cf_dist_id}" ]; then
             echo "Missing dev deploy target (api_url, site_bucket, or cloudfront_distribution_id)." >&2
             exit 1
@@ -246,6 +248,8 @@ jobs:
           echo "api_url=${api_url}" >> "${GITHUB_OUTPUT}"
           echo "site_bucket=${site_bucket}" >> "${GITHUB_OUTPUT}"
           echo "cf_dist_id=${cf_dist_id}" >> "${GITHUB_OUTPUT}"
+          echo "cognito_domain_url=${cognito_domain_url}" >> "${GITHUB_OUTPUT}"
+          echo "cognito_client_id=${cognito_client_id}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -259,6 +263,8 @@ jobs:
         env:
           NEXT_PUBLIC_LOCAL_AUTH: "0"
           NEXT_PUBLIC_API_BASE_URL: ${{ steps.tf-apply.outputs.api_url }}
+          NEXT_PUBLIC_COGNITO_DOMAIN: ${{ steps.tf-apply.outputs.cognito_domain_url }}
+          NEXT_PUBLIC_COGNITO_CLIENT_ID: ${{ steps.tf-apply.outputs.cognito_client_id }}
           SITE_BUCKET: ${{ steps.tf-apply.outputs.site_bucket }}
           CF_DIST_ID: ${{ steps.tf-apply.outputs.cf_dist_id }}
         run: |
@@ -424,6 +430,8 @@ jobs:
           if [ -z "${prod_cf_dist_id}" ]; then
             prod_cf_dist_id="$(terraform -chdir=infra/envs/prod output -raw cloudfront_distribution_id 2>/dev/null || true)"
           fi
+          cognito_domain_url="$(terraform -chdir=infra/envs/prod output -raw cognito_domain_url 2>/dev/null || true)"
+          cognito_client_id="$(terraform -chdir=infra/envs/prod output -raw cognito_client_id 2>/dev/null || true)"
           if [ -z "${prod_api_url}" ] || [ -z "${prod_site_bucket}" ] || [ -z "${prod_cf_dist_id}" ]; then
             echo "Missing prod deploy target (prod_api_url, prod_site_bucket, or prod_cf_dist_id)." >&2
             exit 1
@@ -431,6 +439,8 @@ jobs:
           echo "prod_api_url=${prod_api_url}" >> "${GITHUB_OUTPUT}"
           echo "prod_site_bucket=${prod_site_bucket}" >> "${GITHUB_OUTPUT}"
           echo "prod_cf_dist_id=${prod_cf_dist_id}" >> "${GITHUB_OUTPUT}"
+          echo "cognito_domain_url=${cognito_domain_url}" >> "${GITHUB_OUTPUT}"
+          echo "cognito_client_id=${cognito_client_id}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -444,6 +454,8 @@ jobs:
         env:
           NEXT_PUBLIC_LOCAL_AUTH: "0"
           NEXT_PUBLIC_API_BASE_URL: ${{ steps.tf-apply.outputs.prod_api_url }}
+          NEXT_PUBLIC_COGNITO_DOMAIN: ${{ steps.tf-apply.outputs.cognito_domain_url }}
+          NEXT_PUBLIC_COGNITO_CLIENT_ID: ${{ steps.tf-apply.outputs.cognito_client_id }}
           SITE_BUCKET: ${{ steps.tf-apply.outputs.prod_site_bucket }}
           CF_DIST_ID: ${{ steps.tf-apply.outputs.prod_cf_dist_id }}
         run: |
