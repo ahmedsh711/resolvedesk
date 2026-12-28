@@ -203,8 +203,13 @@ def test_infra_hcl_invariants_when_present() -> None:
         return
 
     api_tf = (REPO_ROOT / "infra" / "modules" / "api" / "main.tf").read_text(encoding="utf-8")
-    assert "RESPONSE_STREAM" in api_tf
-    assert "vpc_config" not in api_tf
+    api_tf_code = "\n".join(
+        line
+        for line in api_tf.splitlines()
+        if not line.lstrip().startswith(("#", "//"))
+    )
+    assert "RESPONSE_STREAM" in api_tf_code
+    assert "vpc_config" not in api_tf_code
 
     alarms_tf = (REPO_ROOT / "infra" / "modules" / "alarms" / "main.tf").read_text(
         encoding="utf-8"
