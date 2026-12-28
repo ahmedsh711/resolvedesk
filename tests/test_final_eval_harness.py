@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -401,8 +402,16 @@ def test_build_final_test_commands_conventions() -> None:
     assert "--dry-run" in dry_cmds["resolvedesk"]
 
 
-def test_summarize_run_and_report_only_synthetic(tmp_path: Path) -> None:
+def test_summarize_run_and_report_only_synthetic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     harness = _load_harness()
+
+    def fail_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called during --report-only")
+
+    monkeypatch.setattr(harness.subprocess, "run", fail_subprocess)
     ids = ["syn_t1", "syn_t2", "syn_t3", "syn_t4"]
 
     baseline = {
@@ -612,14 +621,25 @@ def test_summarize_run_and_report_only_synthetic(tmp_path: Path) -> None:
     assert "Latency p95" in report
     assert "$0.510000" in report
     assert "not measured" in report
-    assert "+66.7 pp" in report
+    assert "+66.7 pp (n=3, 95% CI [" in report
+    assert "4 test tasks" in report
+    assert "This split has 4 tasks" in report
+    assert "47" not in report
     assert "infrastructure_error" in report
     for tid in ids:
         assert tid not in report
 
 
-def test_report_only_with_synthetic_split_file_and_multi_trial_pass_k(tmp_path: Path) -> None:
+def test_report_only_with_synthetic_split_file_and_multi_trial_pass_k(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     harness = _load_harness()
+
+    def fail_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called during --report-only")
+
+    monkeypatch.setattr(harness.subprocess, "run", fail_subprocess)
     split = _make_synthetic_split()
     t0, t1 = split["test"][0], split["test"][1]
     split_path = tmp_path / "split.json"
@@ -666,6 +686,143 @@ def test_report_only_with_synthetic_split_file_and_multi_trial_pass_k(tmp_path: 
     )
     assert rc == 0
     report = out_path.read_text(encoding="utf-8")
+    assert "| Git commit | `unknown` |" in report
     assert "50.0% (k=2)" in report
+    assert "2 test tasks" in report
+    assert "This split has 2 tasks" in report
+    assert "n=2, 95% CI" in report
+    assert "47" not in report
     assert t0 not in report
     assert t1 not in report
+
+
+def test_cli_execute_pace_rpm_zero_and_sanitized_log_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = _load_harness()
+    split = _make_synthetic_split()
+    test_ids: list[str] = [str(tid) for tid in split["test"]]
+    split_path = tmp_path / "split.json"
+    split_path.write_text(json.dumps(split), encoding="utf-8")
+    data_dir = tmp_path / "raw_data"
+    out_path = tmp_path / "final_report.md"
+
+    monkeypatch.setenv("TAU2_PACE_RPM", "99")
+    monkeypatch.setenv("TAU2_PACE_TPM", "500")
+    monkeypatch.setenv("TAU2_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(harness, "_is_git_clean", lambda: True)
+    monkeypatch.setattr(harness, "_get_git_commit", lambda: "cafe1234")
+    monkeypatch.setattr(
+        harness.shutil,
+        "which",
+        lambda name: "fake-tau2" if name == "tau2" else None,
+    )
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        save_to = cmd[cmd.index("--save-to") + 1]
+        stdout_handle = kwargs["stdout"]
+        assert stdout_handle is not None
+        assert kwargs["stderr"] == subprocess.STDOUT
+        log_path = Path(stdout_handle.name)
+        assert log_path.parent == data_dir / "simulations"
+        assert log_path.name == f"{save_to}.log"
+
+        stdout_handle.write(
+            f"running {test_ids[0]} api_key=SECRET123 Bearer tok999\n".encode()
+        )
+        stdout_handle.flush()
+
+        res_path = data_dir / "simulations" / save_to / "results.json"
+        res_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "simulations": [
+                _sim(tid, reward=1.0 if save_to.startswith("final_resolvedesk") else 0.0)
+                for tid in test_ids
+            ],
+            "note": "api_key=RESSEC456",
+        }
+        res_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        recorded_calls.append(
+            {
+                "cmd": cmd,
+                "env": dict(kwargs["env"]),
+                "log_path": log_path,
+                "res_path": res_path,
+            }
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_run)
+
+    rc = harness.main(
+        [
+            "--execute",
+            "--confirm-frozen-test-run",
+            "--release-tag",
+            "v1.0.0",
+            "--model",
+            "test-model",
+            "--pace-rpm",
+            "0",
+            "--pace-tpm",
+            "123456",
+            "--n-resamples",
+            "200",
+            "--split-path",
+            str(split_path),
+            "--data-dir",
+            str(data_dir),
+            "--output",
+            str(out_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert len(recorded_calls) == 2
+
+    for label, call in zip(("baseline", "resolvedesk"), recorded_calls, strict=True):
+        assert call["env"]["TAU2_PACE_RPM"] == "0"
+        assert call["env"]["TAU2_PACE_TPM"] == "123456"
+        assert f"arm={label} exit_code=0 log_path={call['log_path']}" in captured.out
+        log_text = call["log_path"].read_text(encoding="utf-8")
+        assert "SECRET123" not in log_text
+        assert "tok999" not in log_text
+        assert "[REDACTED]" in log_text
+        res_text = call["res_path"].read_text(encoding="utf-8")
+        assert "RESSEC456" not in res_text
+        assert "[REDACTED]" in res_text
+
+    combined = captured.out + "\n" + captured.err
+    assert "SECRET123" not in combined
+    assert "tok999" not in combined
+    assert "RESSEC456" not in combined
+    for tid in test_ids:
+        assert tid not in combined
+
+    report = out_path.read_text(encoding="utf-8")
+    assert "47 test tasks" in report
+    assert "n=47, 95% CI" in report
+    assert "This split has 47 tasks" in report
+
+
+def test_is_git_clean_uses_utf8_and_untracked_normal(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _load_harness()
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(harness.shutil, "which", lambda name: "git" if name == "git" else None)
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_run)
+    assert harness._is_git_clean() is True
+    assert "--untracked-files=normal" in captured["cmd"]
+    assert captured["kwargs"]["encoding"] == "utf-8"
+    assert captured["kwargs"]["errors"] == "replace"

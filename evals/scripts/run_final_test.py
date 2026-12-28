@@ -730,11 +730,27 @@ def _fmt_cost(summary: Mapping[str, Any]) -> str:
     return "not measured"
 
 
-def _fmt_bootstrap(ci: tuple[float, float, float] | None) -> str:
+def _fmt_bootstrap(
+    ci: tuple[float, float, float] | None,
+    n: int | None = None,
+) -> str:
     if ci is None:
         return "not measured"
     delta, low, high = ci
-    return f"{delta * 100:+.1f} pp (95% CI [{low * 100:+.1f} pp, {high * 100:+.1f} pp])"
+    n_part = f"n={n}, " if n is not None else ""
+    return f"{delta * 100:+.1f} pp ({n_part}95% CI [{low * 100:+.1f} pp, {high * 100:+.1f} pp])"
+
+
+def _paired_common_count(
+    baseline_summary: Mapping[str, Any],
+    final_summary: Mapping[str, Any],
+    key: str,
+) -> int | None:
+    base_map = baseline_summary.get(key)
+    final_map = final_summary.get(key)
+    if not isinstance(base_map, Mapping) or not isinstance(final_map, Mapping):
+        return None
+    return len(set(base_map.keys()) & set(final_map.keys()))
 
 
 def render_final_report(
@@ -749,6 +765,8 @@ def render_final_report(
     paired_pass1_ci: tuple[float, float, float] | None,
     paired_action_ci: tuple[float, float, float] | None,
     billed_cost_usd: float,
+    paired_pass1_n: int | None = None,
+    paired_action_n: int | None = None,
 ) -> str:
     """Render an honest Markdown report comparing baseline and final held-out runs."""
     base_unmatched = baseline_summary.get("unmatched_action_count")
@@ -809,10 +827,36 @@ def render_final_report(
     final_term = final_summary.get("termination_reasons", {})
     all_reasons = sorted(set(base_term.keys()) | set(final_term.keys()))
 
+    task_counts = [
+        count
+        for summary in (baseline_summary, final_summary)
+        if (
+            count := _as_int(
+                summary.get("total_tasks")
+                if summary.get("total_tasks") is not None
+                else summary.get("unique_task_count")
+            )
+        )
+        is not None
+        and count > 0
+    ]
+    total_tasks = max(task_counts) if task_counts else EXPECTED_TEST_COUNT
+    task_noun = "task" if total_tasks == 1 else "tasks"
+    pass1_n = (
+        paired_pass1_n
+        if paired_pass1_n is not None
+        else _paired_common_count(baseline_summary, final_summary, "task_pass1")
+    )
+    action_n = (
+        paired_action_n
+        if paired_action_n is not None
+        else _paired_common_count(baseline_summary, final_summary, "task_action_rate")
+    )
+
     lines = [
         f"# Final Evaluation Report ({release_tag})",
         "",
-        "Held-out evaluation on the 47 test tasks from `banking_knowledge`.",
+        f"Held-out evaluation on the {total_tasks} test {task_noun} from `banking_knowledge`.",
         "Individual task IDs and transcripts are omitted from this report.",
         "",
         "## Run Metadata",
@@ -867,8 +911,8 @@ def render_final_report(
         "",
         "| Metric | Delta and 95% CI |",
         "|---|---|",
-        f"| Pass^1 | {_fmt_bootstrap(paired_pass1_ci)} |",
-        f"| Action check rate | {_fmt_bootstrap(paired_action_ci)} |",
+        f"| Pass^1 | {_fmt_bootstrap(paired_pass1_ci, pass1_n)} |",
+        f"| Action check rate | {_fmt_bootstrap(paired_action_ci, action_n)} |",
         "",
         "## Termination Reasons",
         "",
@@ -889,7 +933,7 @@ def render_final_report(
             "",
             "## Limits",
             "",
-            "- This split has 47 tasks, so confidence intervals are wide.",
+            f"- This split has {total_tasks} {task_noun}, so confidence intervals are wide.",
             "- `tau2-bench` is a public benchmark; task patterns may be in training data.",
             "- Do not tune prompts, retrieval, or agent code after viewing these results.",
             "",
@@ -1002,11 +1046,13 @@ def _is_git_clean(repo_root: Path = REPO_ROOT) -> bool:
     if git_exe is None:
         return False
     proc = subprocess.run(  # noqa: S603
-        [git_exe, "status", "--porcelain"],
+        [git_exe, "status", "--porcelain", "--untracked-files=normal"],
         cwd=repo_root,
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0:
         return False
@@ -1027,6 +1073,16 @@ def _get_git_commit(repo_root: Path = REPO_ROOT) -> str:
     if proc.returncode != 0:
         return "unknown"
     return proc.stdout.strip() or "unknown"
+
+
+def _sanitize_log_file(path: Path, tau2_paced: ModuleType) -> None:
+    if not path.is_file():
+        return
+    try:
+        tau2_paced.sanitize_results_file(path)
+    except UnicodeDecodeError:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        path.write_text(tau2_paced.redact_secrets(raw), encoding="utf-8")
 
 
 def _locate_results_file(env_data_dir: Path, fallback_data_dir: Path, save_to: str) -> Path:
@@ -1223,7 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_ids_json=args.allowed_ids_json,
                 split_path=args.split_path,
             )
-            git_commit = args.git_commit or _get_git_commit()
+            git_commit = args.git_commit or "unknown"
             _write_report_from_files(
                 baseline_path=args.baseline_results,
                 final_path=args.final_results,
@@ -1275,12 +1331,15 @@ def main(argv: list[str] | None = None) -> int:
 
         env = dict(os.environ)
         env.setdefault("TAU2_DATA_DIR", str(args.data_dir))
-        if args.pace_rpm > 0:
-            env["TAU2_PACE_RPM"] = str(args.pace_rpm)
-            env["TAU2_PACE_TPM"] = str(args.pace_tpm)
+        env["TAU2_PACE_RPM"] = str(args.pace_rpm)
+        env["TAU2_PACE_TPM"] = str(args.pace_tpm)
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
 
         tau2_paced = _load_script_module("_rd_tau2_paced", "tau2_paced.py")
         data_dir_env = Path(env["TAU2_DATA_DIR"])
+        log_dir = data_dir_env / "simulations"
+        log_dir.mkdir(parents=True, exist_ok=True)
         result_paths: dict[str, Path] = {}
 
         for label in ("baseline", "resolvedesk"):
@@ -1293,13 +1352,26 @@ def main(argv: list[str] | None = None) -> int:
                 exec_cmd = [tau2_exe, *cmd[1:]]
             else:
                 exec_cmd = cmd
-            proc = subprocess.run(exec_cmd, env=env, check=False)  # noqa: S603
+            log_path = log_dir / f"{save_to}.log"
             results_path = _locate_results_file(data_dir_env, args.data_dir, save_to)
-            if results_path.is_file():
-                tau2_paced.sanitize_results_file(results_path)
+            try:
+                with log_path.open("wb") as log_file:
+                    proc = subprocess.run(  # noqa: S603
+                        exec_cmd,
+                        env=env,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                    )
+            finally:
+                results_path = _locate_results_file(data_dir_env, args.data_dir, save_to)
+                _sanitize_log_file(log_path, tau2_paced)
+                if results_path.is_file():
+                    tau2_paced.sanitize_results_file(results_path)
+            print(f"arm={label} exit_code={proc.returncode} log_path={log_path}")
             if proc.returncode != 0:
                 print(
-                    f"Error: {label} run exited with code {proc.returncode}",
+                    f"Error: {label} run exited with code {proc.returncode} (log: {log_path})",
                     file=sys.stderr,
                 )
                 return proc.returncode
