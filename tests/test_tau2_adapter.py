@@ -901,3 +901,586 @@ def test_adapter_main_skips_litellm_pacer_when_pace_rpm_zero(
 
     adapter.main()
     assert events == ["register", "cli_main"]
+
+
+def _install_fake_tau2_modules(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """Register minimal in-memory tau2 stubs for exercising Tau2ResolveDeskAgent."""
+    from typing import Generic, TypeVar
+
+    from pydantic import BaseModel
+
+    state_t = TypeVar("state_t")
+
+    base_agent_mod = ModuleType("tau2.agent.base_agent")
+
+    class HalfDuplexAgent(Generic[state_t]):
+        def __init__(self, tools: list[Any], domain_policy: str) -> None:
+            self.tools = tools
+            self.domain_policy = domain_policy
+
+    base_agent_mod.HalfDuplexAgent = HalfDuplexAgent  # type: ignore[attr-defined]
+
+    msg_mod = ModuleType("tau2.data_model.message")
+
+    class ToolCall(BaseModel):
+        id: str
+        name: str
+        arguments: dict[str, Any] = {}
+        requestor: str = "assistant"
+
+    class AssistantMessage(BaseModel):
+        role: str = "assistant"
+        content: str | None = None
+        tool_calls: list[ToolCall] | None = None
+
+    class UserMessage(BaseModel):
+        role: str = "user"
+        content: str | None = None
+        is_audio: bool = False
+
+    class ToolMessage(BaseModel):
+        role: str = "tool"
+        id: str
+        content: str | None = None
+        error: bool = False
+
+    class MultiToolMessage(BaseModel):
+        role: str = "tool"
+        tool_messages: list[ToolMessage]
+
+    msg_mod.ToolCall = ToolCall  # type: ignore[attr-defined]
+    msg_mod.AssistantMessage = AssistantMessage  # type: ignore[attr-defined]
+    msg_mod.UserMessage = UserMessage  # type: ignore[attr-defined]
+    msg_mod.ToolMessage = ToolMessage  # type: ignore[attr-defined]
+    msg_mod.MultiToolMessage = MultiToolMessage  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "tau2", ModuleType("tau2"))
+    monkeypatch.setitem(sys.modules, "tau2.agent", ModuleType("tau2.agent"))
+    monkeypatch.setitem(sys.modules, "tau2.agent.base_agent", base_agent_mod)
+    monkeypatch.setitem(sys.modules, "tau2.data_model", ModuleType("tau2.data_model"))
+    monkeypatch.setitem(sys.modules, "tau2.data_model.message", msg_mod)
+    return msg_mod
+
+
+class _FakeToolObj:
+    def __init__(self, name: str, description: str = "desc") -> None:
+        self.openai_schema: dict[str, Any] = {
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object", "properties": {}},
+            }
+        }
+
+
+def test_extract_kb_evidence_from_plaintext_30kb_output() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    sections = []
+    for idx in range(10):
+        body = f"Detailed banking policy rule #{idx}. " + ("A" * 2800)
+        sections.append(
+            f"Document ID: doc_{idx}\n"
+            f"Title: Banking Policy Section {idx}\n"
+            f"Score: {1.0 - idx * 0.05:.2f}\n\n"
+            f"{body}"
+        )
+    # Append duplicate doc_0 to confirm deduplication.
+    sections.append(
+        "Document ID: doc_0\n"
+        "Title: Banking Policy Section 0\n"
+        "Score: 0.99\n\n"
+        "Duplicate content should not appear twice."
+    )
+    large_output = "\n\n---\n\n".join(sections)
+    assert len(large_output) > 28_000
+
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_kb_1",
+            "tool_name": "KB_search",
+            "content": large_output,
+            "error": False,
+        }
+    )
+
+    assert len(snippets) == 6
+    assert len({s.chunk_id for s in snippets}) == 6
+    assert len({s.doc_id for s in snippets}) == 6
+    for idx, snippet in enumerate(snippets):
+        assert snippet.doc_id == f"doc_{idx}"
+        assert snippet.title == f"Banking Policy Section {idx}"
+        assert snippet.chunk_id
+        assert 0 < len(snippet.excerpt) <= 500
+        assert isinstance(snippet.score, float)
+    assert 0 < len(summary) <= 600
+    assert "KB_search returned 6 passages:" in summary
+    assert "Banking Policy Section 0" in summary
+
+
+def test_extract_kb_evidence_from_headings_and_unstructured_blob() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    md_output = "\n\n".join(
+        f"## Guide Topic {idx}\nInformation about topic {idx}. " + ("detail " * 80)
+        for idx in range(8)
+    )
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {"role": "tool", "id": "c1", "tool_name": "grep", "content": md_output, "error": False}
+    )
+    assert len(snippets) == 6
+    assert all(0 < len(s.excerpt) <= 500 for s in snippets)
+    assert all(s.chunk_id and s.doc_id and s.title for s in snippets)
+    assert "grep returned 6 passages:" in summary
+    assert len(summary) <= 600
+
+    # Single giant blob with no separators falls back to chunking.
+    blob = "\n\n".join(f"Paragraph {idx}: " + ("policy text " * 35) for idx in range(10))
+    blob_snippets, blob_summary = adapter.extract_kb_evidence_from_tool_message(
+        {"role": "tool", "id": "c2", "tool_name": "kb_search", "content": blob, "error": False}
+    )
+    assert len(blob_snippets) == 6
+    assert len({s.chunk_id for s in blob_snippets}) == 6
+    assert all(0 < len(s.excerpt) <= 500 for s in blob_snippets)
+    assert len(blob_summary) <= 600
+
+
+def test_extract_kb_evidence_from_json_and_multi_tool_message() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    docs = [
+        {
+            "doc_id": f"jdoc_{idx}",
+            "title": f"JSON Policy {idx}",
+            "content": f"JSON rule {idx}. " + ("B" * 3500),
+            "score": round(0.95 - idx * 0.04, 3),
+        }
+        for idx in range(9)
+    ]
+    # Include a duplicate doc_id.
+    docs.insert(
+        2,
+        {
+            "doc_id": "jdoc_0",
+            "title": "JSON Policy 0 Duplicate",
+            "content": "Should be deduplicated.",
+            "score": 0.99,
+        },
+    )
+    raw_json_wrapped = json.dumps({"results": docs})
+    assert len(raw_json_wrapped) > 30_000
+
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_j",
+            "tool_name": "KB_search",
+            "content": raw_json_wrapped,
+            "error": False,
+        }
+    )
+    assert len(snippets) == 6
+    assert [s.doc_id for s in snippets] == [f"jdoc_{i}" for i in range(6)]
+    assert snippets[0].score == pytest.approx(0.95)
+    assert all(len(s.excerpt) <= 500 for s in snippets)
+    assert len(summary) <= 600
+    assert "KB_search returned 6 passages:" in summary
+
+    # Direct JSON list format.
+    list_snippets, _ = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_list",
+            "tool_name": "KB_search",
+            "content": json.dumps(
+                [
+                    {"id": "d1", "title": "Cards", "text": "Card replacement takes 5 days."},
+                    {"id": "d2", "title": "Wires", "text": "Wire fee is 25 USD."},
+                ]
+            ),
+            "error": False,
+        }
+    )
+    assert len(list_snippets) == 2
+    assert list_snippets[0].doc_id == "d1"
+    assert list_snippets[1].doc_id == "d2"
+
+    # MultiToolMessage with KB_search + grep + non-KB tool.
+    multi_snippets, multi_summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "tool_messages": [
+                {
+                    "id": "m1",
+                    "tool_name": "KB_search",
+                    "content": json.dumps(docs[:4]),
+                    "error": False,
+                },
+                {
+                    "id": "m2",
+                    "tool_name": "grep",
+                    "content": json.dumps(docs[3:8]),
+                    "error": False,
+                },
+                {
+                    "id": "m3",
+                    "tool_name": "get_user_information_by_id",
+                    "content": '{"name": "Omar"}',
+                    "error": False,
+                },
+            ],
+        }
+    )
+    # jdoc_3 overlaps between KB_search and grep so it must be deduplicated, capped at 6.
+    assert len(multi_snippets) == 6
+    assert len({s.doc_id for s in multi_snippets}) == 6
+    assert len(multi_summary) <= 600
+    assert "returned 6 passages:" in multi_summary
+    assert "Omar" in multi_summary
+
+    # MultiToolMessage where first KB_search already fills the cap of 6 must not emit 7+.
+    capped_snippets, capped_summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "tool_messages": [
+                {
+                    "id": "c1",
+                    "tool_name": "KB_search",
+                    "content": json.dumps(docs[:6]),
+                    "error": False,
+                },
+                {
+                    "id": "c2",
+                    "tool_name": "grep",
+                    "content": json.dumps(docs[6:9]),
+                    "error": False,
+                },
+            ],
+        }
+    )
+    assert len(capped_snippets) == 6
+    assert len(capped_summary) <= 600
+
+    # Non-KB tool and errored KB_search produce no snippets and empty summary.
+    assert adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "n1",
+            "tool_name": "get_balance",
+            "content": '{"balance": 100}',
+            "error": False,
+        }
+    ) == ([], "")
+    assert adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "e1",
+            "tool_name": "KB_search",
+            "content": "Timeout error",
+            "error": True,
+        }
+    ) == ([], "")
+
+
+def test_extract_kb_evidence_from_tau2_numbered_multi_doc_output() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    internal_sections = []
+    for idx in range(1, 13):
+        internal_sections.append(
+            f"## Section {idx}: Account Feature Details\n"
+            f"1. Review eligibility rule #{idx}.\n"
+            f"2. Confirm fee schedule for tier {idx}.\n"
+            + ("Policy detail for Green Account checking terms and conditions. " * 25)
+            + "\n\n---\n"
+        )
+    doc1_body = "## Overview\nGreen Account checking FAQ.\n\n" + "\n".join(internal_sections)
+    doc1 = (
+        "1. FAQ: Green Account (checking)\n"
+        "   ID: doc_bank_accounts_faq_001\n"
+        "   Score: 14.2051\n"
+        f"   Content: {doc1_body}"
+    )
+    doc2 = (
+        "2. Internal: PIN Lock Investigation Protocol - Fraud Risk Scoring\n"
+        "   ID: doc_bank_accounts_bank_accounts_(general)_041\n"
+        "   Score: 12.0317\n"
+        "   Content: Step 1: Verify customer identity.\n"
+        "   Step 2: Calculate fraud risk score before unlocking the PIN.\n"
+        "   ## Escalation Thresholds\n"
+        "   Score >= 70 requires transfer to fraud specialist."
+    )
+    doc3 = (
+        "3. Debit Card Replacement Guide\n"
+        "   ID: doc_debit_cards_replacement_009\n"
+        "   Score: 9.5\n"
+        "   Content: Standard replacement arrives in 5 to 7 business days."
+    )
+    raw_output = f"{doc1}\n\n{doc2}\n\n{doc3}"
+    assert len(raw_output) > 19_000
+
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_kb_numbered",
+            "tool_name": "KB_search",
+            "content": raw_output,
+            "error": False,
+        }
+    )
+
+    assert len(snippets) == 3
+    assert [s.doc_id for s in snippets] == [
+        "doc_bank_accounts_faq_001",
+        "doc_bank_accounts_bank_accounts_(general)_041",
+        "doc_debit_cards_replacement_009",
+    ]
+    assert [s.title for s in snippets] == [
+        "FAQ: Green Account (checking)",
+        "Internal: PIN Lock Investigation Protocol - Fraud Risk Scoring",
+        "Debit Card Replacement Guide",
+    ]
+    assert snippets[0].score == pytest.approx(14.2051)
+    assert snippets[1].score == pytest.approx(12.0317)
+    assert snippets[2].score == pytest.approx(9.5)
+    assert all(0 < len(s.excerpt) <= 500 for s in snippets)
+    assert "Green Account checking FAQ." in snippets[0].excerpt
+    assert "Step 1: Verify customer identity." in snippets[1].excerpt
+    assert "Standard replacement arrives in 5 to 7 business days." in snippets[2].excerpt
+    assert len(summary) <= 600
+    assert "KB_search returned 3 passages:" in summary
+    for snippet in snippets:
+        assert snippet.title in summary
+
+
+def test_extract_kb_evidence_tau2_numbered_edge_cases() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+
+    # Single numbered doc with no Content: label, CRLF line endings, and long title.
+    long_title = "Very Long Policy Title " * 12
+    single = (
+        f"1. {long_title}\r\n"
+        "   ID: doc_single_001\r\n"
+        "   Score: 7.25\r\n"
+        "   Body line without Content prefix.\r\n"
+        "   ## Subheading inside single doc\r\n"
+        "   More details."
+    )
+    snippets, summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_single",
+            "tool_name": "KB_search",
+            "content": single,
+            "error": False,
+        }
+    )
+    assert len(snippets) == 1
+    assert snippets[0].doc_id == "doc_single_001"
+    assert snippets[0].score == pytest.approx(7.25)
+    assert len(snippets[0].title) <= 160
+    assert "Body line without Content prefix." in snippets[0].excerpt
+    assert len(summary) <= 600
+
+    # More than 6 numbered docs caps cleanly at 6, and header Score: is not overwritten by body.
+    eight_docs = "\n\n".join(
+        f"{i}. Doc Title {i}\n   ID: num_{i}\n   Score: {20 - i}.5\n"
+        f"   Content: Rule {i}. Score: 999.0"
+        for i in range(1, 9)
+    )
+    capped, capped_summary = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_eight",
+            "tool_name": "KB_search",
+            "content": eight_docs,
+            "error": False,
+        }
+    )
+    assert len(capped) == 6
+    assert [s.doc_id for s in capped] == [f"num_{i}" for i in range(1, 7)]
+    assert [s.score for s in capped] == [pytest.approx(20 - i + 0.5) for i in range(1, 7)]
+    assert len(capped_summary) <= 600
+
+    # Content:-less doc with later Score: and Content: lines inside the body must keep
+    # earlier body lines and ignore the body Score: line.
+    contentless_with_later_markers = (
+        "1. Account Closure Checklist\n"
+        "   ID: doc_boundary_001\n"
+        "   Earlier body line must be preserved.\n"
+        "   Score: 999.0\n"
+        "   Content: Later body text should not hijack header parsing."
+    )
+    boundary_snippets, _ = adapter.extract_kb_evidence_from_tool_message(
+        {
+            "role": "tool",
+            "id": "call_boundary",
+            "tool_name": "KB_search",
+            "content": contentless_with_later_markers,
+            "error": False,
+        }
+    )
+    assert len(boundary_snippets) == 1
+    assert boundary_snippets[0].doc_id == "doc_boundary_001"
+    assert boundary_snippets[0].score == pytest.approx(1.0)
+    assert boundary_snippets[0].excerpt.startswith("Earlier body line must be preserved.")
+
+
+def test_post_handover_stops_looping_on_tool_and_followup_user_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    msg_mod = _install_fake_tau2_modules(monkeypatch)
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    tools = [_FakeToolObj("transfer_to_human_agents"), _FakeToolObj("KB_search")]
+    fake_model = _FakeModelPort([])
+    agent = adapter.create_resolvedesk_agent(tools, "Policy text.", model=fake_model)
+
+    step_calls: list[Any] = []
+
+    class _MockCore:
+        def step(self, state: Any, event: Any) -> tuple[Any, Any]:
+            step_calls.append(event)
+            decision = HandoverDecision(
+                reason_code="token_limit_exceeded",
+                summary="Reached token budget.",
+                customer_message="I am transferring you to a human specialist now.",
+            )
+            return decision, state.model_copy(update={"last_decision": decision, "done": True})
+
+    agent._core = _MockCore()
+    init_state = agent.get_init_state()
+
+    # Turn 1: user message triggers HandoverDecision -> transfer_to_human_agents tool call.
+    msg1, state1 = agent.generate_next_message(
+        msg_mod.UserMessage(content="Help me close my account."), init_state
+    )
+    assert len(step_calls) == 1
+    assert msg1.tool_calls is not None
+    assert msg1.tool_calls[0].name == "transfer_to_human_agents"
+    assert state1.handover_completed is True
+    assert state1.handover_customer_message == "I am transferring you to a human specialist now."
+    transfer_call_id = msg1.tool_calls[0].id
+
+    # Turn 2: tau2 returns ToolMessage("Transfer successful...") -> must NOT call core.step again.
+    msg2, state2 = agent.generate_next_message(
+        msg_mod.ToolMessage(
+            id=transfer_call_id,
+            content="Transfer successful. A human agent will join shortly.",
+            error=False,
+        ),
+        state1,
+    )
+    assert len(step_calls) == 1
+    assert msg2.role == "assistant"
+    assert msg2.tool_calls is None
+    assert msg2.content == "I am transferring you to a human specialist now."
+    assert state2.handover_completed is True
+
+    # Turn 3: MultiToolMessage after handover also does NOT call core.step.
+    msg3, state3 = agent.generate_next_message(
+        msg_mod.MultiToolMessage(
+            tool_messages=[
+                msg_mod.ToolMessage(
+                    id=transfer_call_id, content="Transfer successful.", error=False
+                )
+            ]
+        ),
+        state2,
+    )
+    assert len(step_calls) == 1
+    assert msg3.tool_calls is None
+    assert msg3.content == "I am transferring you to a human specialist now."
+
+    # Turn 4: follow-up UserMessage after handover also does NOT re-call transfer_to_human_agents.
+    msg4, _ = agent.generate_next_message(
+        msg_mod.UserMessage(content="Are you still there?"), state3
+    )
+    assert len(step_calls) == 1
+    assert msg4.tool_calls is None
+    assert msg4.content == "I am transferring you to a human specialist now."
+
+    # Empty handover_customer_message falls back cleanly.
+    fallback_state = state1.model_copy(update={"handover_customer_message": ""})
+    msg_fb, _ = agent.generate_next_message(
+        msg_mod.ToolMessage(id=transfer_call_id, content="Transfer successful."),
+        fallback_state,
+    )
+    assert msg_fb.tool_calls is None
+    assert msg_fb.content == "A human specialist will assist you shortly."
+
+
+def test_generate_next_message_merges_kb_evidence_and_caps_at_12(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    msg_mod = _install_fake_tau2_modules(monkeypatch)
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    tools = [_FakeToolObj("KB_search"), _FakeToolObj("transfer_to_human_agents")]
+    agent = adapter.create_resolvedesk_agent(tools, "Policy text.", model=_FakeModelPort([]))
+
+    captured: list[tuple[Any, Any]] = []
+
+    class _CapturingCore:
+        def step(self, state: Any, event: Any) -> tuple[Any, Any]:
+            captured.append((state, event))
+            return ReplyDecision(message="Got it."), state
+
+    agent._core = _CapturingCore()
+    state = agent.get_init_state()
+    state = state.model_copy(
+        update={"call_id_to_name": {"c1": "KB_search", "c2": "KB_search", "c3": "KB_search"}}
+    )
+
+    def _make_batch(batch_idx: int) -> str:
+        items = [
+            {
+                "doc_id": f"b{batch_idx}_doc_{i}",
+                "title": f"Batch {batch_idx} Doc {i}",
+                "content": f"Content {batch_idx}-{i} " + ("Z" * 1000),
+                "score": 0.9 - i * 0.05,
+            }
+            for i in range(6)
+        ]
+        return json.dumps({"results": items})
+
+    for batch_idx, call_id in enumerate(("c1", "c2", "c3")):
+        _, state = agent.generate_next_message(
+            msg_mod.ToolMessage(id=call_id, content=_make_batch(batch_idx), error=False),
+            state,
+        )
+
+    assert len(captured) == 3
+    first_state, first_event = captured[0]
+    assert isinstance(first_event, ToolResultEvent)
+    assert len(first_event.summary) <= 600
+    assert "KB_search returned 6 passages:" in first_event.summary
+    assert len(first_state.evidence) == 6
+    assert len(first_state.evidence_ids) == 6
+
+    third_state, third_event = captured[2]
+    assert isinstance(third_event, ToolResultEvent)
+    assert len(third_event.summary) <= 600
+    assert len(third_state.evidence) == 12
+    assert len({e.chunk_id for e in third_state.evidence}) == 12
+    assert len(third_state.evidence_ids) == len(set(third_state.evidence_ids))
+    # Most recent batch (batch 2) must be present inside the 12 retained snippets.
+    retained_docs = {e.doc_id for e in third_state.evidence}
+    for i in range(6):
+        assert f"b2_doc_{i}" in retained_docs
+
+
+def test_create_resolvedesk_agent_default_and_override_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_tau2_modules(monkeypatch)
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+    tools = [_FakeToolObj("KB_search")]
+
+    default_agent = adapter.create_resolvedesk_agent(tools, "Policy.", model=_FakeModelPort([]))
+    assert default_agent._core._limits == CaseLimits(
+        max_steps=30,
+        max_tokens=200_000,
+        max_seconds=300.0,
+    )
+
+    custom_limits = CaseLimits(max_steps=7, max_tokens=15_000, max_seconds=45.0)
+    custom_agent = adapter.create_resolvedesk_agent(
+        tools, "Policy.", model=_FakeModelPort([]), limits=custom_limits
+    )
+    assert custom_agent._core._limits == custom_limits
