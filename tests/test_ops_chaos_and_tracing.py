@@ -456,3 +456,63 @@ def test_tracing_failure_does_not_break_customer_turn(
     assert any("RuntimeError" in rec.getMessage() for rec in caplog.records)
     for rec in caplog.records:
         assert "langfuse down" not in rec.getMessage()
+
+
+def test_no_trace_emitted_when_post_orchestrator_commit_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import resolvedesk_api.app as app_module
+
+    tracer = InMemoryCaseTracer()
+    app, _, authority = _build_app(tracer=tracer)
+    maya = _auth_header(authority, role="customer", customer_id="cust_001")
+    original_save = app_module.save_api_idempotency
+
+    def _fail_on_message_save(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("endpoint") == "POST /v1/conversations/messages":
+            raise RuntimeError("simulated idempotency commit failure")
+        return original_save(*args, **kwargs)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        conv_id = client.post(
+            "/v1/conversations",
+            headers={**maya, "Idempotency-Key": "rollback-conv-1"},
+        ).json()["id"]
+
+        monkeypatch.setattr(app_module, "save_api_idempotency", _fail_on_message_save)
+        resp = client.post(
+            f"/v1/conversations/{conv_id}/messages",
+            headers={**maya, "Idempotency-Key": "rollback-msg-1"},
+            json={"content": "Please dispute txn_002."},
+        )
+        _assert_error_envelope(resp, 500, "internal_error")
+
+    assert tracer.records == []
+
+
+def test_preview_masks_card_number_straddling_truncation_boundary() -> None:
+    tracer = InMemoryCaseTracer()
+    app, _, authority = _build_app(tracer=tracer)
+    maya = _auth_header(authority, role="customer", customer_id="cust_001")
+    message = ("x" * 195) + " 4532 0151 1283 0366 please dispute txn_002"
+
+    with TestClient(app) as client:
+        conv_id = client.post(
+            "/v1/conversations",
+            headers={**maya, "Idempotency-Key": "edge-c-1"},
+        ).json()["id"]
+
+        resp = client.post(
+            f"/v1/conversations/{conv_id}/messages",
+            headers={**maya, "Idempotency-Key": "edge-m-1"},
+            json={"content": message},
+        )
+        assert resp.status_code == 200
+
+    assert len(tracer.records) == 1
+    serialized = json.dumps(tracer.records)
+    for fragment in ("4532", "0151", "1283", "0366"):
+        assert fragment not in serialized
+    preview = tracer.records[0]["spans"][0]["preview"]
+    assert len(preview) <= 200
+    assert "<CREDIT_CARD>"[:4] in preview

@@ -188,13 +188,24 @@ class TurnEvent(BaseModel):
     data: dict[str, Any]
 
 
+class PendingTurnTrace(BaseModel):
+    """Masked trace payload deferred until the enclosing database transaction commits."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    record: CaseTraceRecord
+    known_names: tuple[str, ...] = ()
+    known_emails: tuple[str, ...] = ()
+
+
 class TurnResult(BaseModel):
-    """Events and measured model spend (micro-USD) produced by one customer turn."""
+    """Events, measured model spend, and deferred trace produced by one customer turn."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     events: list[TurnEvent]
     spend_microusd: int = 0
+    pending_trace: PendingTurnTrace | None = None
 
 
 class _ModelUnavailableError(Exception):
@@ -710,7 +721,7 @@ class ProductionTurnOrchestrator:
             limits=limits if limits is not None else CaseLimits(),
         )
 
-    def _emit_turn_trace(
+    def _build_pending_trace(
         self,
         *,
         trace_id: str,
@@ -728,15 +739,16 @@ class ProductionTurnOrchestrator:
         spans: list[dict[str, Any]],
         known_names: Sequence[str],
         known_emails: Sequence[str],
-    ) -> None:
+    ) -> PendingTurnTrace | None:
         if self._tracer is None:
-            return
+            return None
         try:
-            masked_preview = mask_pii_text(
-                content[:_MAX_TRACE_PREVIEW_CHARS],
+            masked_content = mask_pii_text(
+                content,
                 known_names=known_names,
                 known_emails=known_emails,
             )
+            masked_preview = masked_content[:_MAX_TRACE_PREVIEW_CHARS]
             all_spans: list[dict[str, Any]] = [
                 {"name": "customer_message", "preview": masked_preview},
                 *spans,
@@ -756,15 +768,33 @@ class ProductionTurnOrchestrator:
                 handover=handover,
                 spans=all_spans,
             )
+            return PendingTurnTrace(
+                record=record,
+                known_names=tuple(known_names),
+                known_emails=tuple(known_emails),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Trace build failed trace_id=%s error_type=%s",
+                trace_id,
+                type(exc).__name__,
+            )
+            return None
+
+    def emit_turn_trace(self, pending_trace: PendingTurnTrace | None) -> None:
+        """Emit a previously prepared trace record after DB commit; never raises."""
+        if self._tracer is None or pending_trace is None:
+            return
+        try:
             self._tracer.record_case_turn(
-                record,
-                known_names=known_names,
-                known_emails=known_emails,
+                pending_trace.record,
+                known_names=pending_trace.known_names,
+                known_emails=pending_trace.known_emails,
             )
         except Exception as exc:
             logger.warning(
                 "Trace emit failed trace_id=%s error_type=%s",
-                trace_id,
+                pending_trace.record.trace_id,
                 type(exc).__name__,
             )
 
@@ -1035,7 +1065,7 @@ class ProductionTurnOrchestrator:
                     data={"conversation_id": conversation.id, "status": "handed_over"},
                 ),
             ]
-            self._emit_turn_trace(
+            pending_trace = self._build_pending_trace(
                 trace_id=trace_id,
                 case_id=conversation.case_id,
                 conversation_id=conversation.id,
@@ -1059,7 +1089,7 @@ class ProductionTurnOrchestrator:
                 known_names=known_names,
                 known_emails=known_emails,
             )
-            return TurnResult(events=events, spend_microusd=0)
+            return TurnResult(events=events, spend_microusd=0, pending_trace=pending_trace)
 
         case_state = CaseState.model_validate(conversation.state_json)
         current_event: UserMessageEvent | ToolResultEvent = UserMessageEvent(text=content)
@@ -1201,7 +1231,7 @@ class ProductionTurnOrchestrator:
             _TURN_TELEMETRY.reset(telemetry_token)
 
         spend_microusd, model_calls, model_name, search_latency_ms = telemetry.snapshot()
-        self._emit_turn_trace(
+        pending_trace = self._build_pending_trace(
             trace_id=trace_id,
             case_id=conversation.case_id,
             conversation_id=conversation.id,
@@ -1218,7 +1248,11 @@ class ProductionTurnOrchestrator:
             known_names=known_names,
             known_emails=known_emails,
         )
-        return TurnResult(events=result_events, spend_microusd=spend_microusd)
+        return TurnResult(
+            events=result_events,
+            spend_microusd=spend_microusd,
+            pending_trace=pending_trace,
+        )
 
     def handle_confirmation_answer(
         self,

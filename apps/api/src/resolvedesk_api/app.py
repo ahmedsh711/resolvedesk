@@ -64,6 +64,7 @@ from resolvedesk_api.model_adapter import (
     create_openrouter_config,
 )
 from resolvedesk_api.orchestrator import (
+    PendingTurnTrace,
     ProductionTurnOrchestrator,
     SqlAlchemyDailyUsageStore,
     TurnEvent,
@@ -533,6 +534,7 @@ def create_app(
         )
         should_record_external_usage = False
         recorded_spend_microusd = 0
+        pending_trace: PendingTurnTrace | None = None
 
         with resolved_session_factory() as session:
             with session.begin():
@@ -597,6 +599,7 @@ def create_app(
                     saved_events = saved.response_json.get("events", [])
                     cached_events = [TurnEvent.model_validate(item) for item in saved_events]
                     if saved.response_json == expected_payload:
+                        pending_trace = turn_result.pending_trace
                         if use_sql_daily_usage:
                             add_daily_usage(
                                 session,
@@ -607,6 +610,7 @@ def create_app(
                             should_record_external_usage = True
                             recorded_spend_microusd = turn_result.spend_microusd
 
+        resolved_orchestrator.emit_turn_trace(pending_trace)
         if should_record_external_usage:
             resolved_spend_limiter.record_usage(
                 spend_microusd=recorded_spend_microusd,
