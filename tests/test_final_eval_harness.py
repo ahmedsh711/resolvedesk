@@ -51,6 +51,7 @@ def _sim(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     handover: bool = False,
+    trial: int | None = None,
 ) -> dict[str, Any]:
     reward_info: dict[str, Any] = {"reward": reward}
     if db_match is not None:
@@ -79,6 +80,8 @@ def _sim(
         entry["output_tokens"] = output_tokens
     if handover:
         entry["handover"] = True
+    if trial is not None:
+        entry["trial"] = trial
     return entry
 
 
@@ -647,10 +650,10 @@ def test_report_only_with_synthetic_split_file_and_multi_trial_pass_k(
 
     results = {
         "simulations": [
-            _sim(t0, reward=1.0, input_tokens=100, output_tokens=10),
-            _sim(t0, reward=1.0, input_tokens=120, output_tokens=12),
-            _sim(t1, reward=1.0, input_tokens=80, output_tokens=8),
-            _sim(t1, reward=0.0, input_tokens=90, output_tokens=9),
+            _sim(t0, reward=1.0, input_tokens=100, output_tokens=10, trial=0),
+            _sim(t0, reward=1.0, input_tokens=120, output_tokens=12, trial=1),
+            _sim(t1, reward=1.0, input_tokens=80, output_tokens=8, trial=0),
+            _sim(t1, reward=0.0, input_tokens=90, output_tokens=9, trial=1),
         ]
     }
     summary = harness.summarize_run(results, set(split["test"]))
@@ -788,7 +791,10 @@ def test_cli_execute_pace_rpm_zero_and_sanitized_log_capture(
     for label, call in zip(("baseline", "resolvedesk"), recorded_calls, strict=True):
         assert call["env"]["TAU2_PACE_RPM"] == "0"
         assert call["env"]["TAU2_PACE_TPM"] == "123456"
-        assert f"arm={label} exit_code=0 log_path={call['log_path']}" in captured.out
+        assert (
+            f"arm={label} start_index=0 batch_count=47 exit_code=0 "
+            f"log_path={call['log_path']} results_path={call['res_path']}"
+        ) in captured.out
         log_text = call["log_path"].read_text(encoding="utf-8")
         assert "SECRET123" not in log_text
         assert "tok999" not in log_text
@@ -838,3 +844,403 @@ def test_sanitize_file_handles_non_utf8_bytes(tmp_path: Path) -> None:
     sanitized = bad_file.read_text(encoding="utf-8")
     assert "RAWSECRET999" not in sanitized
     assert "api_key=[REDACTED]" in sanitized
+
+
+def test_cli_dry_run_single_arm_batch_and_hides_test_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = _load_harness()
+    real_split = json.loads(REAL_SPLIT_PATH.read_text(encoding="utf-8"))
+    test_ids: list[str] = [str(tid) for tid in real_split["test"]]
+
+    def fail_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called during --dry-run")
+
+    monkeypatch.setattr(harness.subprocess, "run", fail_subprocess)
+
+    rc = harness.main(
+        [
+            "--dry-run",
+            "--release-tag",
+            "v1.0.0",
+            "--model",
+            "test-model",
+            "--arm",
+            "baseline",
+            "--start-index",
+            "10",
+            "--batch-size",
+            "8",
+            "--seed",
+            "42",
+            "--split-path",
+            str(REAL_SPLIT_PATH),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "total_tasks=47" in captured.out
+    assert "start_index=10" in captured.out
+    assert "batch_count=8" in captured.out
+    assert "arm=baseline" in captured.out
+    assert "save_to=final_baseline_v1.0.0_s42_b10_8" in captured.out
+    assert "baseline:" in captured.out
+    assert "resolvedesk:" not in captured.out
+    combined = captured.out + "\n" + captured.err
+    for tid in test_ids:
+        assert tid not in combined
+
+
+def test_cli_dry_run_invalid_batch_bounds_exit_nonzero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = _load_harness()
+    real_split = json.loads(REAL_SPLIT_PATH.read_text(encoding="utf-8"))
+    test_ids: list[str] = [str(tid) for tid in real_split["test"]]
+
+    for extra_args in (
+        ["--start-index", "-1"],
+        ["--start-index", "47"],
+        ["--batch-size", "0"],
+    ):
+        rc = harness.main(
+            [
+                "--dry-run",
+                "--release-tag",
+                "v1.0.0",
+                "--model",
+                "test-model",
+                "--split-path",
+                str(REAL_SPLIT_PATH),
+                *extra_args,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.err.strip()
+        combined = captured.out + "\n" + captured.err
+        for tid in test_ids:
+            assert tid not in combined
+
+
+def test_build_final_test_commands_arm_and_batch_suffix() -> None:
+    harness = _load_harness()
+    ids = ["syn_01", "syn_02"]
+
+    only_base = harness.build_final_test_commands(
+        test_task_ids=ids,
+        release_tag="v1.0.0",
+        agent_llm="agent-m",
+        user_llm="user-m",
+        arm="baseline",
+        batch_suffix="_b10_8",
+        dry_run=True,
+    )
+    assert list(only_base.keys()) == ["baseline"]
+    assert only_base["baseline"][only_base["baseline"].index("--save-to") + 1] == (
+        "final_baseline_v1.0.0_s42_b10_8"
+    )
+
+    only_rd = harness.build_final_test_commands(
+        test_task_ids=ids,
+        release_tag="v1.0.0",
+        agent_llm="agent-m",
+        user_llm="user-m",
+        arm="resolvedesk",
+        batch_suffix="_b0_2",
+        dry_run=True,
+    )
+    assert list(only_rd.keys()) == ["resolvedesk"]
+    assert only_rd["resolvedesk"][only_rd["resolvedesk"].index("--save-to") + 1] == (
+        "final_resolvedesk_v1.0.0_s42_b0_2"
+    )
+
+    with pytest.raises(ValueError, match="Unsupported arm"):
+        harness.build_final_test_commands(
+            test_task_ids=ids,
+            release_tag="v1.0.0",
+            agent_llm="agent-m",
+            user_llm="user-m",
+            arm="invalid",
+        )
+
+
+def test_merge_results_files_precedence_and_guards(tmp_path: Path) -> None:
+    harness = _load_harness()
+    allowed = {"syn_t1", "syn_t2", "syn_t3", "syn_t4"}
+
+    # Disjoint batches + earlier infra error superseded by later clean retry +
+    # earlier clean kept when later file has infra error +
+    # both errors keeping the latest.
+    p1 = tmp_path / "b1.json"
+    p2 = tmp_path / "b2.json"
+    p1.write_text(
+        json.dumps(
+            {
+                "simulations": [
+                    _sim("syn_t1", termination_reason="infrastructure_error"),
+                    _sim("syn_t2", reward=1.0),
+                    _sim("syn_t3", termination_reason="infra_error"),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    p2.write_text(
+        json.dumps(
+            {
+                "simulations": [
+                    _sim("syn_t1", reward=1.0),
+                    _sim("syn_t2", termination_reason="infrastructure_error"),
+                    _sim("syn_t3", termination_reason="error", error="timeout"),
+                    _sim("syn_t4", reward=0.0),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    merged = harness.merge_results_files([p1, p2], allowed)
+    assert merged["merge_stats"] == {"source_files": 2, "superseded_infra_errors": 3}
+    by_tid = {sim["task_id"]: sim for sim in merged["simulations"]}
+    assert set(by_tid.keys()) == allowed
+    assert by_tid["syn_t1"]["reward_info"]["reward"] == 1.0
+    assert by_tid["syn_t2"]["reward_info"]["reward"] == 1.0
+    assert by_tid["syn_t3"]["termination_reason"] == "error"
+    assert by_tid["syn_t3"]["error"] == "timeout"
+    assert by_tid["syn_t4"]["reward_info"]["reward"] == 0.0
+
+    # Duplicate clean retry case counts superseded_infra_errors == 1 cleanly.
+    r1 = tmp_path / "r1.json"
+    r2 = tmp_path / "r2.json"
+    r1.write_text(
+        json.dumps({"simulations": [_sim("syn_t1", termination_reason="infrastructure_error")]}),
+        encoding="utf-8",
+    )
+    r2.write_text(
+        json.dumps({"simulations": [_sim("syn_t1", reward=1.0)]}),
+        encoding="utf-8",
+    )
+    retry_merged = harness.merge_results_files([r1, r2], allowed)
+    assert retry_merged["merge_stats"] == {"source_files": 2, "superseded_infra_errors": 1}
+    assert retry_merged["simulations"][0]["reward_info"]["reward"] == 1.0
+
+    # Duplicate clean evaluation for the same (task_id, trial) raises without echoing task ID.
+    c1 = tmp_path / "c1.json"
+    c2 = tmp_path / "c2.json"
+    c1.write_text(json.dumps({"simulations": [_sim("syn_t1", reward=0.0)]}), encoding="utf-8")
+    c2.write_text(json.dumps({"simulations": [_sim("syn_t1", reward=1.0)]}), encoding="utf-8")
+    with pytest.raises(
+        ValueError, match="Duplicate clean evaluation found for the same task and trial"
+    ) as dup_exc:
+        harness.merge_results_files([c1, c2], allowed)
+    assert "syn_t1" not in str(dup_exc.value)
+
+    # Non-int trial defaults to 0 and still catches duplicate clean evaluations.
+    n1 = tmp_path / "n1.json"
+    n2 = tmp_path / "n2.json"
+    n1.write_text(
+        json.dumps(
+            {
+                "simulations": [
+                    {
+                        "task_id": "syn_t1",
+                        "trial": "bad",
+                        "reward_info": {"reward": 0.0},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    n2.write_text(
+        json.dumps({"simulations": [_sim("syn_t1", reward=1.0, trial=0)]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate clean evaluation"):
+        harness.merge_results_files([n1, n2], allowed)
+
+    # Foreign task ID is rejected without echoing it.
+    f1 = tmp_path / "f1.json"
+    f1.write_text(
+        json.dumps({"simulations": [_sim("secret_foreign_777", reward=1.0)]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="outside the allowed set") as foreign_exc:
+        harness.merge_results_files([f1], allowed)
+    assert "secret_foreign_777" not in str(foreign_exc.value)
+
+
+def test_report_only_merges_multiple_files_per_arm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _load_harness()
+
+    def fail_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called during --report-only")
+
+    monkeypatch.setattr(harness.subprocess, "run", fail_subprocess)
+    ids = ["syn_m1", "syn_m2", "syn_m3", "syn_m4"]
+    allowed_path = tmp_path / "allowed.json"
+    allowed_path.write_text(json.dumps(ids), encoding="utf-8")
+
+    b1 = tmp_path / "base_b0_2.json"
+    b2 = tmp_path / "base_b2_2.json"
+    b3_retry = tmp_path / "base_b2_retry.json"
+    f1 = tmp_path / "final_b0_2.json"
+    f2 = tmp_path / "final_b2_2.json"
+    out = tmp_path / "merged_report.md"
+
+    b1.write_text(
+        json.dumps({"simulations": [_sim("syn_m1", reward=1.0), _sim("syn_m2", reward=0.0)]}),
+        encoding="utf-8",
+    )
+    b2.write_text(
+        json.dumps(
+            {
+                "simulations": [
+                    _sim("syn_m3", termination_reason="infrastructure_error"),
+                    _sim("syn_m4", reward=0.0),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    b3_retry.write_text(
+        json.dumps({"simulations": [_sim("syn_m3", reward=0.0)]}),
+        encoding="utf-8",
+    )
+    f1.write_text(
+        json.dumps({"simulations": [_sim("syn_m1", reward=1.0), _sim("syn_m2", reward=1.0)]}),
+        encoding="utf-8",
+    )
+    f2.write_text(
+        json.dumps({"simulations": [_sim("syn_m3", reward=1.0), _sim("syn_m4", reward=0.0)]}),
+        encoding="utf-8",
+    )
+
+    rc = harness.main(
+        [
+            "--report-only",
+            "--baseline-results",
+            str(b1),
+            str(b2),
+            str(b3_retry),
+            "--final-results",
+            str(f1),
+            str(f2),
+            "--allowed-ids-json",
+            str(allowed_path),
+            "--release-tag",
+            "v1.0.0",
+            "--model",
+            "test-model",
+            "--seed",
+            "42",
+            "--n-resamples",
+            "1000",
+            "--output",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    report = out.read_text(encoding="utf-8")
+
+    base_lo, base_hi = harness.wilson_ci(1, 4)
+    final_lo, final_hi = harness.wilson_ci(3, 4)
+    delta, ci_lo, ci_hi = harness.paired_bootstrap_ci(
+        [1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0], n_resamples=1000, seed=42
+    )
+    assert (
+        f"1/4 (25.0%, Wilson 95% CI [{base_lo * 100:.1f}%, {base_hi * 100:.1f}%])" in report
+    )
+    assert (
+        f"3/4 (75.0%, Wilson 95% CI [{final_lo * 100:.1f}%, {final_hi * 100:.1f}%])" in report
+    )
+    assert (
+        f"{delta * 100:+.1f} pp (n=4, 95% CI [{ci_lo * 100:+.1f} pp, {ci_hi * 100:+.1f} pp])"
+        in report
+    )
+    assert "| Source result files | 3 | 2 |" in report
+    assert "| Superseded infra errors (retries) | 1 | 0 |" in report
+    assert "4 test tasks" in report
+    for tid in ids:
+        assert tid not in report
+
+
+def test_cli_execute_single_arm_batch_no_output_required(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = _load_harness()
+    split = _make_synthetic_split()
+    test_ids: list[str] = [str(tid) for tid in split["test"]]
+    split_path = tmp_path / "split.json"
+    split_path.write_text(json.dumps(split), encoding="utf-8")
+    data_dir = tmp_path / "raw_data"
+
+    monkeypatch.setenv("TAU2_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(harness, "_is_git_clean", lambda: True)
+    monkeypatch.setattr(
+        harness.shutil,
+        "which",
+        lambda name: "fake-tau2" if name == "tau2" else None,
+    )
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        recorded_cmds.append(cmd)
+        save_to = cmd[cmd.index("--save-to") + 1]
+        res_path = data_dir / "simulations" / save_to / "results.json"
+        res_path.parent.mkdir(parents=True, exist_ok=True)
+        res_path.write_text(
+            json.dumps({"simulations": [_sim(tid, reward=1.0) for tid in test_ids[2:4]]}),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_run)
+
+    rc = harness.main(
+        [
+            "--execute",
+            "--confirm-frozen-test-run",
+            "--release-tag",
+            "v1.0.0",
+            "--model",
+            "test-model",
+            "--arm",
+            "resolvedesk",
+            "--start-index",
+            "2",
+            "--batch-size",
+            "2",
+            "--seed",
+            "42",
+            "--split-path",
+            str(split_path),
+            "--data-dir",
+            str(data_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert len(recorded_cmds) == 1
+    cmd = recorded_cmds[0]
+    save_to = cmd[cmd.index("--save-to") + 1]
+    assert save_to == "final_resolvedesk_v1.0.0_s42_b2_2"
+    tid_idx = cmd.index("--task-ids")
+    assert cmd[tid_idx + 1 : tid_idx + 3] == test_ids[2:4]
+    expected_res = data_dir / "simulations" / save_to / "results.json"
+    expected_log = data_dir / "simulations" / f"{save_to}.log"
+    assert (
+        f"arm=resolvedesk start_index=2 batch_count=2 exit_code=0 "
+        f"log_path={expected_log} results_path={expected_res}"
+    ) in captured.out
+    combined = captured.out + "\n" + captured.err
+    for tid in test_ids:
+        assert tid not in combined
