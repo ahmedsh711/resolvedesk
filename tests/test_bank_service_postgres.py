@@ -20,7 +20,7 @@ from resolvedesk_bank import (
 from resolvedesk_bank.seed import seed_synthetic_bank
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
-from testcontainers.postgres import PostgresContainer
+from testcontainers.community.postgres import PostgresContainer
 
 _ALEMBIC_INI = Path(__file__).resolve().parent.parent / "packages" / "bank" / "alembic.ini"
 

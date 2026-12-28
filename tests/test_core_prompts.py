@@ -190,7 +190,7 @@ def test_decide_messages_keep_static_system_prefix_and_bound_context() -> None:
             chunk_id=f"doc:{i}",
             doc_id="doc",
             title=f"Policy {i}",
-            excerpt="e" * 700,
+            excerpt="e" * 3000,
             score=1.0 - i * 0.01,
         )
         for i in range(15)
@@ -234,7 +234,7 @@ def test_decide_messages_keep_static_system_prefix_and_bound_context() -> None:
 
     payload_1 = json.loads(msgs_1[1].content)
     assert len(payload_1["evidence"]) == 12
-    assert all(len(item["excerpt"]) == 500 for item in payload_1["evidence"])
+    assert all(len(item["excerpt"]) == 2500 for item in payload_1["evidence"])
     assert len(payload_1["tool_observations"]) == 10
     assert all(len(item["summary"]) == 600 for item in payload_1["tool_observations"])
     assert len(payload_1["recent_turns"]) == 8

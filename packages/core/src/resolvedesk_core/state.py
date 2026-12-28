@@ -16,7 +16,7 @@ class EvidenceSnippet(BaseModel):
     chunk_id: str
     doc_id: str
     title: str
-    excerpt: str = Field(max_length=500)
+    excerpt: str = Field(max_length=2500)
     score: float
 
 

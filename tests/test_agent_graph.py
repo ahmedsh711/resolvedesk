@@ -142,7 +142,7 @@ def test_happy_path_understand_search_decide_reply() -> None:
                     chunk_id="od:1",
                     doc_id="od",
                     title="Overdraft Fees",
-                    text="Standard overdraft fees apply once per day." + ("z" * 600),
+                    text="Standard overdraft fees apply once per day." + ("z" * 2600),
                     score=0.92,
                     version=1,
                 )
@@ -159,7 +159,7 @@ def test_happy_path_understand_search_decide_reply() -> None:
     assert updated.steps_used == 1
     assert updated.tokens_used == 105
     assert updated.evidence_ids == ["od:1"]
-    assert len(updated.evidence[0].excerpt) == 500
+    assert len(updated.evidence[0].excerpt) == 2500
     assert updated.search_queries_run == ["overdraft fee limit"]
     assert updated.last_searched_fingerprint == updated.checklist_fingerprint
     assert updated.needs_search is False
