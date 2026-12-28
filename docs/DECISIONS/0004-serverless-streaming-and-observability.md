@@ -19,7 +19,7 @@ Two platform constraints shaped the design:
 
 The API runs as a multi-stage non-root container (`apps/api/Dockerfile`, UID `10001`) bundling AWS Lambda Web Adapter `1.1.0` with `AWS_LWA_INVOKE_MODE=response_stream`, `AWS_LWA_READINESS_CHECK_PATH=/health`, and port `8080`. The Terraform module (`infra/modules/api/main.tf`) leaves the function outside a VPC so Function URL streaming works with zero NAT gateway spend.
 
-Local Docker verification measured an `897MB` image running as UID `10001`, and `scripts/smoke_live_api.py` confirmed live SSE events (`delta`, `confirmation_required`, `done`).
+Local Docker verification measured a `977MB` image running as UID `10001` with `boto3` `1.45.5` (up from `897MB` in Phase 6 before adding Langfuse, OpenTelemetry, Presidio, and `boto3`), and `scripts/smoke_live_api.py --check-sse` confirmed live SSE events (`delta`, `confirmation_required`, `done`).
 
 ### 2. Static Next.js export on S3/CloudFront and Neon Free Postgres
 
@@ -69,4 +69,4 @@ When the model adapter raises `TimeoutError`, `ConnectionError`, or `RuntimeErro
   - AWS deployment, live CloudWatch alarm firing, live-model load testing, and a timed rollback drill remain `not measured` because no AWS resources have been created yet (`$0.00` spent).
   - Lambda cold starts and Neon Free scale-to-zero sleep (after 5 minutes idle) will add first-request latency on a live demo.
   - Static Next.js 16.5.3 export writes nested `__next.<route>/__PAGE__.txt` files while `<Link>` prefetches dot-separated paths; `prefetch={false}` avoids noisy 404s during navigation, and CloudFront routing should be verified after deploy.
-  - The local API container image is `897MB` due to Python scientific/runtime dependencies in the API venv; trimming unused packages is a future size improvement.
+  - The local API container image is `977MB` due to Python scientific/runtime dependencies (including `boto3`, Presidio, and OpenTelemetry) in the API venv; trimming unused packages is a future size improvement.
