@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-27
-- **References:** `docs/PLAN.md` Sections 3.3, 3.4, and 4
+- **References:** `docs/BRIEF.md`, `pyproject.toml`, `.importlinter`
 
 ## Context
 
@@ -15,11 +15,11 @@ If the agent calls FastAPI, boto3, SQLAlchemy, or Langfuse directly, the benchma
 
 Package isolation also matters. The τ-Banking benchmark requires Python 3.12 or 3.13 and pins LiteLLM below version `1.82.7`. Putting benchmark dependencies into the main product workspace would pull older transitive packages into production.
 
-Finally, model access in Release 1 only needs two providers: Amazon Bedrock and OpenRouter. Both can sit behind an OpenAI-compatible HTTP interface, along with vLLM and Ollama for local testing. In March 2026, LiteLLM versions `1.82.7` and `1.82.8` were published with credential-stealing code before being removed the same day (`docs/PLAN.md` Section 4).
+Finally, model access in Release 1 only needs two providers: Amazon Bedrock and OpenRouter. Both can sit behind an OpenAI-compatible HTTP interface, along with vLLM and Ollama for local testing. In March 2026, LiteLLM versions `1.82.7` and `1.82.8` were published with credential-stealing code before being removed the same day.
 
 ## Decision
 
-We adopt three architectural boundaries defined in `docs/PLAN.md` Sections 3.4 and 4.
+We adopt three architectural boundaries for Release 1.
 
 ### 1. Ports-and-adapters `AgentCore`
 
@@ -43,7 +43,7 @@ The benchmark lives in `evals/` as its own `uv` project with its own `pyproject.
 
 ### 3. Thin custom model port using the OpenAI SDK
 
-Model calls go through a thin custom port implemented on top of the OpenAI SDK (planned version `3.76.1` in `docs/PLAN.md` Section 4) instead of LiteLLM. The port handles provider routing, timeouts, retries, and cost recording, and holds no business rules (`docs/PLAN.md` Section 3.3).
+Model calls go through a thin custom port implemented on top of the OpenAI SDK (pinned in `uv.lock`) instead of LiteLLM. The port handles provider routing, timeouts, retries, and cost recording, and holds no business rules.
 
 We avoid LiteLLM in the product because March 2026 versions `1.82.7` and `1.82.8` contained credential-stealing code, as noted in the [LiteLLM security update](https://docs.litellm.ai/blog/security-update-march-2026). Later LiteLLM versions are usable, but two providers do not justify the larger dependency surface.
 
