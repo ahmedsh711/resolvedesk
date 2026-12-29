@@ -78,6 +78,11 @@ locals {
     ? aws_iam_openid_connect_provider.github[0].arn
     : var.existing_oidc_provider_arn
   )
+  oidc_subject_prefix = (
+    trimspace(var.github_oidc_subject_prefix) != ""
+    ? trimspace(var.github_oidc_subject_prefix)
+    : "repo:${var.github_repository}"
+  )
   account_id = data.aws_caller_identity.current.account_id
   partition  = data.aws_partition.current.partition
 }
@@ -103,8 +108,8 @@ data "aws_iam_policy_document" "github_deploy_trust" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values = [
-        "repo:${var.github_repository}:ref:refs/heads/main",
-        "repo:${var.github_repository}:environment:production",
+        "${local.oidc_subject_prefix}:ref:refs/heads/main",
+        "${local.oidc_subject_prefix}:environment:production",
       ]
     }
   }
@@ -491,8 +496,8 @@ data "aws_iam_policy_document" "github_plan_trust" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values = [
-        "repo:${var.github_repository}:pull_request",
-        "repo:${var.github_repository}:ref:refs/heads/main",
+        "${local.oidc_subject_prefix}:pull_request",
+        "${local.oidc_subject_prefix}:ref:refs/heads/main",
       ]
     }
   }
