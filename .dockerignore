@@ -16,6 +16,4 @@ tests
 *.sqlite3
 node_modules
 logs
-AGENTS.md
-.agents
-scripts/ralph-loop.ps1
+scripts

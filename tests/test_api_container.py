@@ -103,9 +103,7 @@ def test_dockerignore_excludes_sensitive_and_non_runtime_paths() -> None:
         "*.sqlite3",
         "node_modules",
         "logs",
-        "AGENTS.md",
-        ".agents",
-        "scripts/ralph-loop.ps1",
+        "scripts",
     }
     missing = sorted(expected - lines)
     assert not missing, f".dockerignore missing entries: {missing}"

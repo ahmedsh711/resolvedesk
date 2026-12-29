@@ -73,7 +73,7 @@ All 4 CloudWatch alarms defined in `infra/modules/alarms/main.tf` have matching 
 |---|---|---|
 | Prompt caching layout | Stable system/policy instructions placed before dynamic case state in `prompts/understand_v1.md` and `prompts/agent_v1.md` | Maximizes prefix cache hit rate on providers supporting prompt caching |
 | Bounded context window | `<= 12` evidence items, `<= 8` recent turns, `<= 500` char excerpts (raised to `<= 2,500` in commit `425d138`), `<= 600` char tool observations | Prevents unbounded input token growth across long chats |
-| Model choice | `gemini/gemini-3.5-flash-lite` free tier for dev/val (`$0.00` billed) | Paid reference estimate from `docs/PLAN.md` §5.5: ~`$0.17`/task (`25` calls × `8k` input / `300` output tokens at `$0.62` / `$1.85` per 1M tokens) |
+| Model choice | `gemini/gemini-3.5-flash-lite` free tier for dev/val (`$0.00` billed) | Paid reference estimate: ~`$0.17`/task (`25` calls × `8k` input / `300` output tokens at `$0.62` / `$1.85` per 1M tokens) |
 | Tracing free-tier cap | Deterministic SHA-256 sampler (`LANGFUSE_SAMPLE_RATE`) on `trace_id` | Keeps Langfuse cloud usage within `50,000` free units/month by sampling whole turns |
 | Demo spend caps | `daily_usage` table (`max_daily_requests`, `max_daily_spend_microusd`) + per-actor sliding-window limiter | Stops public demo traffic cleanly with `429` before runaway bills |
 | Cloud idle cost | Lambda outside VPC (no NAT gateway), S3 + CloudFront, Neon Free Postgres | Scales to zero when idle |
