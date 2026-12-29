@@ -20,6 +20,12 @@ variable "github_repository" {
   default     = "ahmedsh711/resolvedesk"
 }
 
+variable "github_oidc_subject_prefix" {
+  description = "Optional immutable GitHub Actions OIDC subject prefix (for example repo:owner@id/name@id). Defaults to repo:<github_repository>."
+  type        = string
+  default     = ""
+}
+
 variable "deploy_role_name" {
   description = "IAM role name assumed by GitHub Actions for deployments."
   type        = string

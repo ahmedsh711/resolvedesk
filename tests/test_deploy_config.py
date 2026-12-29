@@ -106,6 +106,11 @@ def test_deploy_job_dag_and_image_promotion() -> None:
         f"Only 'build' may run docker build; found: {docker_build_jobs}"
     )
 
+    build_script = _job_text(jobs["build"])
+    assert "--platform linux/amd64" in build_script
+    assert "--provenance=false" in build_script
+    assert "--sbom=false" in build_script
+
     for env_job in ("build", "deploy-dev", "deploy-prod"):
         condition = str(jobs[env_job].get("if", ""))
         assert "github.ref == 'refs/heads/main'" in condition, (
@@ -232,7 +237,9 @@ def test_infra_hcl_invariants_when_present() -> None:
     bootstrap_vars = (bootstrap_dir / "variables.tf").read_text(encoding="utf-8")
     bootstrap_outputs = (bootstrap_dir / "outputs.tf").read_text(encoding="utf-8")
     assert "ahmedsh711/resolvedesk" in bootstrap_vars
+    assert "github_oidc_subject_prefix" in bootstrap_vars
     assert "var.github_repository" in bootstrap_tf
+    assert "github_oidc_subject_prefix" in bootstrap_tf
     assert "use_lockfile" in bootstrap_tf
     assert 'resource "aws_ecr_repository" "api"' in bootstrap_tf
     assert 'image_tag_mutability = "IMMUTABLE"' in bootstrap_tf
