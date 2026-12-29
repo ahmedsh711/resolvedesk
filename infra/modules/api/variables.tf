@@ -76,7 +76,7 @@ variable "bedrock_model_arns" {
 variable "memory_size" {
   description = "Lambda memory allocation in MB."
   type        = number
-  default     = 512
+  default     = 1769
 }
 
 variable "timeout" {
