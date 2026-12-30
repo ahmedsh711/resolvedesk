@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import threading
 from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -15,10 +16,14 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from resolvedesk_bank import (
     BankError,
     ConversationRecord,
+    FastEmbedTextEmbedder,
     IdempotencyConflictError,
     InsufficientFundsError,
     InvalidStateError,
     NotFoundError,
+    PolicyChunk,
+    PolicyDocument,
+    PostgresPolicyRetriever,
     add_daily_usage,
     compute_request_hash,
     create_bank_engine,
@@ -35,6 +40,7 @@ from resolvedesk_bank import (
     save_api_idempotency,
 )
 from resolvedesk_bank import ValidationError as BankValidationError
+from resolvedesk_core.ports import PolicyPassage, PolicyRetriever, TextEmbedder
 from resolvedesk_core.state import new_case_state
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -148,12 +154,91 @@ def _format_sse_event(event: TurnEvent) -> str:
     return f"event: {event.event}\ndata: {data_json}\n\n"
 
 
+class DatabasePolicyRetriever:
+    """PolicyRetriever backed by PostgreSQL policy tables with fallback support."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        fallback: PolicyRetriever | None = None,
+        embedder: TextEmbedder | None = None,
+        embedding_model: str = "BAAI/bge-small-en-v1.5",
+    ) -> None:
+        self._session_factory = session_factory
+        self._fallback = fallback
+        self._embedder = embedder
+        self._embedder_lock = threading.Lock()
+        self._embedding_model = embedding_model
+
+    def _run_fallback(self, query: str, *, top_k: int) -> list[PolicyPassage]:
+        if self._fallback is None:
+            return []
+        return self._fallback.search(query, top_k=top_k)
+
+    def _get_or_create_embedder(self) -> TextEmbedder:
+        with self._embedder_lock:
+            if self._embedder is None:
+                self._embedder = FastEmbedTextEmbedder(model_name=self._embedding_model)
+            return self._embedder
+
+    def search(self, query: str, *, top_k: int = 6) -> list[PolicyPassage]:
+        """Search policy chunks in PostgreSQL, falling back when unavailable or empty."""
+        if top_k <= 0:
+            return []
+
+        use_fallback = False
+        has_embeddings = False
+        with self._session_factory() as session:
+            if session.get_bind().dialect.name != "postgresql":
+                use_fallback = True
+            else:
+                has_docs = (
+                    session.execute(select(PolicyDocument.doc_id).limit(1)).first() is not None
+                )
+                if not has_docs:
+                    use_fallback = True
+                else:
+                    has_embeddings = (
+                        session.execute(
+                            select(PolicyChunk.id)
+                            .where(
+                                PolicyChunk.embedding_model == self._embedding_model,
+                                PolicyChunk.embedding.is_not(None),
+                            )
+                            .limit(1)
+                        ).first()
+                        is not None
+                    )
+
+        if use_fallback:
+            return self._run_fallback(query, top_k=top_k)
+
+        if has_embeddings:
+            retriever = PostgresPolicyRetriever(
+                self._session_factory,
+                mode="hybrid_rrf",
+                embedder=self._get_or_create_embedder(),
+            )
+        else:
+            retriever = PostgresPolicyRetriever(
+                self._session_factory,
+                mode="fts",
+            )
+        return retriever.search(query, top_k=top_k)
+
+
 def _build_default_orchestrator(
     settings: ApiSettings,
     *,
+    session_factory: sessionmaker[Session] | None = None,
     tracer: CaseTracer | None = None,
 ) -> ProductionTurnOrchestrator:
-    retriever = DemoPolicyRetriever()
+    fallback = DemoPolicyRetriever()
+    retriever: PolicyRetriever = (
+        DatabasePolicyRetriever(session_factory, fallback=fallback)
+        if session_factory is not None
+        else fallback
+    )
     if settings.model_mode == "demo":
         return ProductionTurnOrchestrator(
             model=DemoModelAdapter(),
@@ -162,7 +247,7 @@ def _build_default_orchestrator(
         )
     if settings.model_mode == "gemini":
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        model_name = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash"
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when model_mode='gemini'")
         config = create_gemini_openai_config(model=model_name, api_key=api_key)
@@ -241,7 +326,11 @@ def create_app(
     resolved_orchestrator = (
         orchestrator
         if orchestrator is not None
-        else _build_default_orchestrator(settings, tracer=tracer)
+        else _build_default_orchestrator(
+            settings,
+            session_factory=resolved_session_factory,
+            tracer=tracer,
+        )
     )
 
     resolved_local_authority: LocalJwtAuthority | None = None

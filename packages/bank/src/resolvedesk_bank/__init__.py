@@ -87,6 +87,10 @@ from resolvedesk_bank.schemas import (
     TransactionSummary,
     TransferResult,
 )
+from resolvedesk_bank.seed import (
+    SYNTHETIC_POLICY_DOCUMENTS,
+    seed_synthetic_policies,
+)
 from resolvedesk_bank.service import (
     MAX_FEE_REFUND_MINOR,
     file_dispute,
@@ -103,6 +107,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "MAX_FEE_REFUND_MINOR",
+    "SYNTHETIC_POLICY_DOCUMENTS",
     "Account",
     "AccountSummary",
     "ApiIdempotencyRecord",
@@ -181,6 +186,7 @@ __all__ = [
     "record_proposed_action",
     "resolve_handover",
     "save_api_idempotency",
+    "seed_synthetic_policies",
     "transfer_between_own_accounts",
     "update_conversation",
     "utcnow",
