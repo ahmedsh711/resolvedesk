@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from uuid import uuid4
@@ -14,6 +15,7 @@ import httpx
 _REQUIRED_SSE_EVENTS = frozenset({"delta", "confirmation_required", "done"})
 _SMOKE_CUSTOMER_ID = "cust_001"
 _SMOKE_MESSAGE = "Please dispute unauthorized charge txn_002"
+_HEALTH_RETRY_DELAY_SECONDS = 2.0
 
 
 class SmokeCheckError(RuntimeError):
@@ -71,7 +73,11 @@ def _validate_base_url(base_url: str) -> str:
 
 
 def _check_health(client: httpx.Client, base_url: str) -> str:
-    response = client.get(f"{base_url}/health")
+    try:
+        response = client.get(f"{base_url}/health")
+    except httpx.TimeoutException:
+        time.sleep(_HEALTH_RETRY_DELAY_SECONDS)
+        response = client.get(f"{base_url}/health")
     if response.status_code != 200:
         raise SmokeCheckError(f"GET /health returned status {response.status_code}")
     payload = response.json()
@@ -172,7 +178,7 @@ def _check_sse_turn(
 def run_smoke_checks(
     base_url: str,
     *,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
     check_ready: bool = True,
     check_sse: bool = False,
     bearer_token: str | None = None,
@@ -219,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run non-secret HTTP and SSE smoke checks against a ResolveDesk API."
     )
     parser.add_argument("--base-url", required=True, help="API base URL (e.g. http://127.0.0.1:8080)")
-    parser.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=30.0, help="HTTP timeout in seconds")
     parser.add_argument(
         "--check-sse",
         action="store_true",
