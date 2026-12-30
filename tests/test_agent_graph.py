@@ -891,3 +891,167 @@ def test_long_distinct_read_tool_calls_do_not_falsely_collide() -> None:
     assert "#" in s2.recent_tool_calls[0] and "#" in s2.recent_tool_calls[1]
     assert s2.recent_tool_calls[0] != s2.recent_tool_calls[1]
     assert len(model.calls) == 4
+
+
+def test_failed_read_tool_evicts_signature_allowing_retry_after_intervening_step() -> None:
+    tools = [
+        ToolSpec(
+            name="read_account",
+            description="Read account details.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"account_id": {"type": "string"}},
+                "required": ["account_id"],
+            },
+            is_write=False,
+        ),
+        ToolSpec(
+            name="verify_identity",
+            description="Check verification status.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"user_id": {"type": "string"}},
+                "required": ["user_id"],
+            },
+            is_write=False,
+        ),
+    ]
+    model = FakeModel(
+        [
+            # Step 1: request read_account (will fail)
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "read_account",
+                    "arguments": {"account_id": "acct-1"},
+                    "evidence_ids": [],
+                    "rationale": "First attempt before verification",
+                }
+            ),
+            # Step 2: tool result ok=False evicts read_account; call verify_identity
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "verify_identity",
+                    "arguments": {"user_id": "u-1"},
+                    "evidence_ids": [],
+                    "rationale": "Unlock access first",
+                }
+            ),
+            # Step 3: verify_identity ok=True; retry exact same read_account call cleanly
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "read_account",
+                    "arguments": {"account_id": "acct-1"},
+                    "evidence_ids": [],
+                    "rationale": "Retry after verification",
+                }
+            ),
+            # Step 4: read_account ok=True; repeating it now triggers duplicate guard & handover
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "read_account",
+                    "arguments": {"account_id": "acct-1"},
+                    "evidence_ids": [],
+                    "rationale": "Accidental repeat after success",
+                }
+            ),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "read_account",
+                    "arguments": {"account_id": "acct-1"},
+                    "evidence_ids": [],
+                    "rationale": "Second repeat after success",
+                }
+            ),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=tools)
+
+    d1, s1 = core.step(new_case_state(), UserMessageEvent(text="Check my account"))
+    assert isinstance(d1, ToolRequestDecision)
+    assert s1.recent_tool_calls == ['read_account({"account_id":"acct-1"})']
+
+    d2, s2 = core.step(
+        s1,
+        ToolResultEvent(
+            call_id="c1",
+            tool_name="read_account",
+            summary="Error: Tool not yet available",
+            ok=False,
+        ),
+    )
+    assert isinstance(d2, ToolRequestDecision)
+    assert d2.tool_name == "verify_identity"
+    assert s2.recent_tool_calls == ['verify_identity({"user_id":"u-1"})']
+
+    d3, s3 = core.step(
+        s2,
+        ToolResultEvent(
+            call_id="c2",
+            tool_name="verify_identity",
+            summary="Verified",
+            ok=True,
+        ),
+    )
+    assert isinstance(d3, ToolRequestDecision)
+    assert d3.tool_name == "read_account"
+    assert d3.arguments == {"account_id": "acct-1"}
+    assert s3.recent_tool_calls == [
+        'verify_identity({"user_id":"u-1"})',
+        'read_account({"account_id":"acct-1"})',
+    ]
+
+    d4, s4 = core.step(
+        s3,
+        ToolResultEvent(
+            call_id="c3",
+            tool_name="read_account",
+            summary="Account active",
+            ok=True,
+        ),
+    )
+    assert isinstance(d4, HandoverDecision)
+    assert d4.reason_code == "duplicate_tool_call"
+    assert s4.done is True
+    assert "already executed" in model.calls[8][0][-1].content
+
+
+def test_failed_read_tool_removes_only_last_matching_signature() -> None:
+    core = ResolveDeskAgentCore(FakeModel([]))
+    sig_a = 'read_account({"account_id":"acct-1"})'
+    sig_b = 'verify_identity({"user_id":"u-1"})'
+    state = new_case_state().model_copy(
+        update={
+            "recent_tool_calls": [sig_a, sig_b, sig_a],
+            "last_decision": ToolRequestDecision(
+                tool_name="read_account",
+                arguments={"account_id": "acct-1"},
+            ),
+        }
+    )
+
+    updated = core._append_event(
+        state,
+        ToolResultEvent(call_id="c1", tool_name="read_account", summary="Error: temp", ok=False),
+    )
+    assert updated.recent_tool_calls == [sig_a, sig_b]
+
+    mismatched = core._append_event(
+        state,
+        ToolResultEvent(call_id="c2", tool_name="other_tool", summary="Error: temp", ok=False),
+    )
+    assert mismatched.recent_tool_calls == [sig_a, sig_b, sig_a]
+
+    blank_name = core._append_event(
+        state,
+        ToolResultEvent(call_id="c3", tool_name="", summary="Error: temp", ok=False),
+    )
+    assert blank_name.recent_tool_calls == [sig_a, sig_b]

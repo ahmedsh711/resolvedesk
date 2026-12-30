@@ -60,9 +60,9 @@ DEFAULT_PACE_RPM = 12
 DEFAULT_PACE_TPM = 200_000
 DEFAULT_MAX_429_RETRIES = 6
 DEFAULT_MAX_NETWORK_RETRIES = 3
-DEFAULT_EVAL_MAX_STEPS = 30
-DEFAULT_EVAL_MAX_TOKENS = 200_000
-DEFAULT_EVAL_MAX_SECONDS = 300.0
+DEFAULT_EVAL_MAX_STEPS = 50
+DEFAULT_EVAL_MAX_TOKENS = 600_000
+DEFAULT_EVAL_MAX_SECONDS = 600.0
 DEFAULT_HANDOVER_MESSAGE = "A human specialist will assist you shortly."
 KB_TOOL_NAMES: frozenset[str] = frozenset({"kb_search", "grep"})
 MAX_KB_EVIDENCE_PER_MESSAGE = 6
@@ -205,6 +205,12 @@ def decision_to_payload(
     raise TypeError(f"Unsupported decision type: {type(decision).__name__}")
 
 
+def _tool_result_is_ok(message: dict[str, Any]) -> bool:
+    if bool(message.get("error", False)):
+        return False
+    return not str(message.get("content") or "").lstrip().startswith("Error:")
+
+
 def _format_single_tool_summary(message: dict[str, Any]) -> str:
     content = "" if message.get("content") is None else str(message.get("content"))
     label = str(message.get("tool_name") or message.get("name") or message.get("id") or "tool")
@@ -246,7 +252,7 @@ def event_from_message_dict(message: dict[str, Any]) -> Event:
                 item_name = str(item.get("tool_name") or item.get("name") or "tool")
                 if item_name not in tool_names:
                     tool_names.append(item_name)
-                if bool(item.get("error", False)):
+                if not _tool_result_is_ok(item):
                     all_ok = False
                 item_budget = base_budget + (1 if idx < remainder else 0)
                 parts.append(_format_single_tool_summary(item)[:item_budget])
@@ -261,7 +267,7 @@ def event_from_message_dict(message: dict[str, Any]) -> Event:
         call_id = str(message.get("id") or "")
         tool_name = str(message.get("tool_name") or message.get("name") or "")
         content = "" if message.get("content") is None else str(message.get("content"))
-        ok = not bool(message.get("error", False))
+        ok = _tool_result_is_ok(message)
         return ToolResultEvent(
             call_id=call_id,
             tool_name=tool_name,

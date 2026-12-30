@@ -19,6 +19,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from resolvedesk_core.prompts import PROMPT_VERSION
+
 DOMAIN = "banking_knowledge"
 ALLOWED_SPLITS: tuple[str, ...] = ("dev", "val")
 ALLOWED_AGENTS: tuple[str, ...] = ("resolvedesk", "llm_agent")
@@ -30,7 +32,7 @@ DEFAULT_MAX_CONCURRENCY = 1
 DEFAULT_COMMUNICATE_SCORER = "substring"
 DEFAULT_PACE_RPM = 12
 DEFAULT_PACE_TPM = 200_000
-DEFAULT_PROMPT_VERSION = "v1"
+DEFAULT_PROMPT_VERSION = PROMPT_VERSION
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 EVALS_DIR = SCRIPT_DIR.parent
