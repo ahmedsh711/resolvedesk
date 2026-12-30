@@ -9,7 +9,7 @@ from typing import Any, Literal, Protocol, cast
 
 from fastapi import FastAPI
 from resolvedesk_bank import Base, create_bank_engine, create_session_factory
-from resolvedesk_bank.seed import seed_synthetic_bank
+from resolvedesk_bank.seed import seed_synthetic_bank, seed_synthetic_policies
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
@@ -155,6 +155,7 @@ def create_app_from_env() -> FastAPI:
     if seed_demo:
         with session_factory() as session:
             seed_synthetic_bank(session)
+            seed_synthetic_policies(session)
 
     return create_app(
         settings,
