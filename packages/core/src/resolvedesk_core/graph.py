@@ -17,6 +17,7 @@ from resolvedesk_core.decisions import (
     HandoverDecision,
     ReplyDecision,
     ToolRequestDecision,
+    ToolResultEvent,
     UnderstandOutput,
     UserMessageEvent,
     parse_decision_json,
@@ -240,7 +241,22 @@ class ResolveDeskAgentCore:
         bounded_obs = (
             observations[-self._max_tool_observations :] if self._max_tool_observations > 0 else []
         )
-        return case_state.model_copy(update={"tool_observations": bounded_obs})
+        update: dict[str, Any] = {"tool_observations": bounded_obs}
+        if (
+            isinstance(event, ToolResultEvent)
+            and not event.ok
+            and isinstance(case_state.last_decision, ToolRequestDecision)
+            and (not event.tool_name or case_state.last_decision.tool_name == event.tool_name)
+        ):
+            failed_sig = _canonical_tool_signature(
+                case_state.last_decision.tool_name,
+                case_state.last_decision.arguments,
+            )
+            recent = case_state.recent_tool_calls
+            if failed_sig in recent:
+                last_idx = len(recent) - 1 - recent[::-1].index(failed_sig)
+                update["recent_tool_calls"] = [*recent[:last_idx], *recent[last_idx + 1 :]]
+        return case_state.model_copy(update=update)
 
     def _understand(self, state: _GraphState) -> dict[str, Any]:
         original_state = state["case_state"]

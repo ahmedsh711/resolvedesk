@@ -25,7 +25,7 @@ from resolvedesk_core.ports import (
     PolicyRetriever,
     ToolSpec,
 )
-from resolvedesk_core.prompts import MAX_EVIDENCE_EXCERPT_CHARS
+from resolvedesk_core.prompts import MAX_EVIDENCE_EXCERPT_CHARS, PROMPT_VERSION
 from resolvedesk_core.state import CaseLimits, new_case_state
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -163,8 +163,6 @@ def test_run_agent_eval_dry_run_command_and_metadata(
             "gemini/test-user",
             "--num-tasks",
             "2",
-            "--prompt-version",
-            "v1",
             "--seed",
             "42",
             "--pace-rpm",
@@ -228,7 +226,7 @@ def test_run_agent_eval_dry_run_command_and_metadata(
     assert meta["tau2_commit"] == split["tau2_commit"]
     assert meta["split"] == split_name
     assert meta["agent"] == agent
-    assert meta["prompt_version"] == "v1"
+    assert meta["prompt_version"] == PROMPT_VERSION
     assert meta["task_ids"] == expected_ids
     assert meta["dry_run"] is True
 
@@ -455,6 +453,88 @@ def test_event_from_message_dict_handles_user_single_and_multi_tool() -> None:
 
     with pytest.raises(ValueError, match="Unsupported incoming message role"):
         adapter.event_from_message_dict({"role": "system", "content": "bad"})
+
+
+def test_event_from_message_dict_treats_error_prefix_as_not_ok() -> None:
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+
+    single_err = adapter.event_from_message_dict(
+        {
+            "role": "tool",
+            "id": "call_err",
+            "tool_name": "x",
+            "content": "Error: Tool 'x' has not been unlocked.",
+            "error": False,
+        }
+    )
+    assert isinstance(single_err, ToolResultEvent)
+    assert single_err.ok is False
+
+    single_leading_ws_err = adapter.event_from_message_dict(
+        {
+            "role": "tool",
+            "id": "call_ws_err",
+            "tool_name": "x",
+            "content": "  \nError: Tool 'x' has not been unlocked.",
+            "error": False,
+        }
+    )
+    assert isinstance(single_leading_ws_err, ToolResultEvent)
+    assert single_leading_ws_err.ok is False
+
+    single_ok = adapter.event_from_message_dict(
+        {
+            "role": "tool",
+            "id": "call_ok",
+            "tool_name": "x",
+            "content": "Account status: active",
+            "error": False,
+        }
+    )
+    assert isinstance(single_ok, ToolResultEvent)
+    assert single_ok.ok is True
+
+    multi_err = adapter.event_from_message_dict(
+        {
+            "role": "tool",
+            "tool_messages": [
+                {"id": "t1", "tool_name": "ok_tool", "content": "All good", "error": False},
+                {
+                    "id": "t2",
+                    "tool_name": "x",
+                    "content": "Error: Tool 'x' has not been unlocked.",
+                    "error": False,
+                },
+            ],
+        }
+    )
+    assert isinstance(multi_err, ToolResultEvent)
+    assert multi_err.ok is False
+    assert "[x ERROR] Error: Tool 'x' has not been unlocked." in multi_err.summary
+
+    assert (
+        adapter.extract_kb_evidence_from_tool_message(
+            {
+                "role": "tool",
+                "tool_name": "KB_search",
+                "content": "Error: Tool 'KB_search' unavailable.",
+                "error": False,
+            }
+        )
+        == ([], "")
+    )
+
+    multi_ok = adapter.event_from_message_dict(
+        {
+            "role": "tool",
+            "tool_messages": [
+                {"id": "t1", "tool_name": "ok_tool", "content": "No error here", "error": False},
+                {"id": "t2", "tool_name": "other", "content": None, "error": False},
+            ],
+        }
+    )
+    assert isinstance(multi_ok, ToolResultEvent)
+    assert multi_ok.ok is True
 
 
 def test_local_keyword_policy_retriever_ranks_matching_doc_first() -> None:
@@ -1476,9 +1556,9 @@ def test_create_resolvedesk_agent_default_and_override_limits(
 
     default_agent = adapter.create_resolvedesk_agent(tools, "Policy.", model=_FakeModelPort([]))
     assert default_agent._core._limits == CaseLimits(
-        max_steps=30,
-        max_tokens=200_000,
-        max_seconds=300.0,
+        max_steps=50,
+        max_tokens=600_000,
+        max_seconds=600.0,
     )
 
     custom_limits = CaseLimits(max_steps=7, max_tokens=15_000, max_seconds=45.0)
