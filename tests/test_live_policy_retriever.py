@@ -92,7 +92,10 @@ def test_seed_synthetic_policies_inserts_six_docs_and_is_idempotent() -> None:
         "pol_handover_001",
     }
     assert len(SYNTHETIC_POLICY_DOCUMENTS) == 6
-    assert {doc.doc_id for doc in SYNTHETIC_POLICY_DOCUMENTS} == expected_ids
+    by_id = {doc.doc_id: doc for doc in SYNTHETIC_POLICY_DOCUMENTS}
+    assert set(by_id) == expected_ids
+    assert "$10,000.00" in by_id["pol_transfer_001"].content
+    assert "disputes, fee refunds, or transfers over" in by_id["pol_handover_001"].content
 
     sf = _make_sqlite_session_factory()
     with sf() as session:
@@ -248,7 +251,15 @@ def test_database_policy_retriever_postgres_embeddings_uses_hybrid_rrf(
     embedder_cls.assert_called_once_with(model_name="BAAI/bge-small-en-v1.5")
     assert fake_session.execute.call_count == 2
 
-    # Second call reuses explicit embedder without calling FastEmbedTextEmbedder again.
+    # Second call on the same lazy retriever reuses the cached embedder.
+    sf_repeat, _ = _make_fake_pg_session_factory(has_docs=True, has_embeddings=True)
+    retriever._session_factory = sf_repeat
+    repeat_results = retriever.search("stolen card", top_k=4)
+    assert repeat_results == expected
+    assert captured["kwargs"]["embedder"] is lazy_embedder
+    embedder_cls.assert_called_once_with(model_name="BAAI/bge-small-en-v1.5")
+
+    # Explicit embedder bypasses FastEmbedTextEmbedder entirely.
     sf2, _ = _make_fake_pg_session_factory(has_docs=True, has_embeddings=True)
     explicit_embedder = _StubEmbedder(model_name="custom/embed-model")
     embedder_cls.reset_mock()
@@ -294,6 +305,10 @@ def test_build_default_orchestrator_gemini_defaults_to_gemini_3_5_flash(
     _build_default_orchestrator(settings, session_factory=sf)
     assert captured_config["config"].model == "gemini-3.5-flash"
     assert isinstance(captured_retrievers[-1], DatabasePolicyRetriever)
+
+    monkeypatch.setenv("GEMINI_MODEL", "")
+    _build_default_orchestrator(settings, session_factory=sf)
+    assert captured_config["config"].model == "gemini-3.5-flash"
 
     _build_default_orchestrator(settings)
     assert isinstance(captured_retrievers[-1], DemoPolicyRetriever)

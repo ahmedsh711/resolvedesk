@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import threading
 from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -166,6 +167,7 @@ class DatabasePolicyRetriever:
         self._session_factory = session_factory
         self._fallback = fallback
         self._embedder = embedder
+        self._embedder_lock = threading.Lock()
         self._embedding_model = embedding_model
 
     def _run_fallback(self, query: str, *, top_k: int) -> list[PolicyPassage]:
@@ -173,40 +175,49 @@ class DatabasePolicyRetriever:
             return []
         return self._fallback.search(query, top_k=top_k)
 
+    def _get_or_create_embedder(self) -> TextEmbedder:
+        with self._embedder_lock:
+            if self._embedder is None:
+                self._embedder = FastEmbedTextEmbedder(model_name=self._embedding_model)
+            return self._embedder
+
     def search(self, query: str, *, top_k: int = 6) -> list[PolicyPassage]:
         """Search policy chunks in PostgreSQL, falling back when unavailable or empty."""
         if top_k <= 0:
             return []
 
+        use_fallback = False
+        has_embeddings = False
         with self._session_factory() as session:
             if session.get_bind().dialect.name != "postgresql":
-                return self._run_fallback(query, top_k=top_k)
-
-            has_docs = session.execute(select(PolicyDocument.doc_id).limit(1)).first() is not None
-            if not has_docs:
-                return self._run_fallback(query, top_k=top_k)
-
-            has_embeddings = (
-                session.execute(
-                    select(PolicyChunk.id)
-                    .where(
-                        PolicyChunk.embedding_model == self._embedding_model,
-                        PolicyChunk.embedding.is_not(None),
+                use_fallback = True
+            else:
+                has_docs = (
+                    session.execute(select(PolicyDocument.doc_id).limit(1)).first() is not None
+                )
+                if not has_docs:
+                    use_fallback = True
+                else:
+                    has_embeddings = (
+                        session.execute(
+                            select(PolicyChunk.id)
+                            .where(
+                                PolicyChunk.embedding_model == self._embedding_model,
+                                PolicyChunk.embedding.is_not(None),
+                            )
+                            .limit(1)
+                        ).first()
+                        is not None
                     )
-                    .limit(1)
-                ).first()
-                is not None
-            )
+
+        if use_fallback:
+            return self._run_fallback(query, top_k=top_k)
 
         if has_embeddings:
-            embedder = self._embedder
-            if embedder is None:
-                embedder = FastEmbedTextEmbedder(model_name=self._embedding_model)
-                self._embedder = embedder
             retriever = PostgresPolicyRetriever(
                 self._session_factory,
                 mode="hybrid_rrf",
-                embedder=embedder,
+                embedder=self._get_or_create_embedder(),
             )
         else:
             retriever = PostgresPolicyRetriever(
@@ -236,7 +247,7 @@ def _build_default_orchestrator(
         )
     if settings.model_mode == "gemini":
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip()
+        model_name = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash"
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when model_mode='gemini'")
         config = create_gemini_openai_config(model=model_name, api_key=api_key)
