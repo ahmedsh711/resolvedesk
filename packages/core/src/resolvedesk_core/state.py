@@ -12,6 +12,7 @@ from resolvedesk_core.decisions import ChecklistItem, Decision
 MAX_RECENT_TOOL_CALLS = 20
 MAX_TOOL_CALL_SIGNATURE_CHARS = 200
 MAX_OBSERVATION_SUMMARY_LENGTH = 2_000
+MAX_EVIDENCE_EXCERPT_LENGTH = 6_000
 
 
 class EvidenceSnippet(BaseModel):
@@ -20,7 +21,7 @@ class EvidenceSnippet(BaseModel):
     chunk_id: str
     doc_id: str
     title: str
-    excerpt: str = Field(max_length=2500)
+    excerpt: str = Field(max_length=MAX_EVIDENCE_EXCERPT_LENGTH)
     score: float
 
 

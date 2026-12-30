@@ -441,7 +441,11 @@ class ResolveDeskAgentCore:
                     if tool_spec is None:
                         allowed = ", ".join(sorted(self._allowed_tool_names)) or "(none)"
                         raise ValueError(
-                            f"Unknown tool_name {candidate.tool_name!r}. Allowed tools: {allowed}."
+                            f"Unknown tool_name {candidate.tool_name!r}. "
+                            f"If {candidate.tool_name!r} is a sub-tool referenced in policy, "
+                            "pass its name as an argument to an appropriate wrapper tool "
+                            "from the allowed tools if one exists. "
+                            f"Allowed tools: {allowed}."
                         )
                     if not tool_spec.is_write:
                         signature = _canonical_tool_signature(

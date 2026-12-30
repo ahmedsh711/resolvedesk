@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 from collections.abc import Sequence
+from enum import Enum
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -1058,7 +1059,7 @@ def test_extract_kb_evidence_from_plaintext_30kb_output() -> None:
     adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
     sections = []
     for idx in range(10):
-        body = f"Detailed banking policy rule #{idx}. " + ("A" * 2800)
+        body = f"Detailed banking policy rule #{idx}. " + ("A" * 6500)
         sections.append(
             f"Document ID: doc_{idx}\n"
             f"Title: Banking Policy Section {idx}\n"
@@ -1115,7 +1116,7 @@ def test_extract_kb_evidence_from_headings_and_unstructured_blob() -> None:
     assert len(summary) <= 600
 
     # Single giant blob with no separators falls back to chunking.
-    blob = "\n\n".join(f"Paragraph {idx}: " + ("policy text " * 70) for idx in range(20))
+    blob = "\n\n".join(f"Paragraph {idx}: " + ("policy text " * 70) for idx in range(50))
     blob_snippets, blob_summary = adapter.extract_kb_evidence_from_tool_message(
         {"role": "tool", "id": "c2", "tool_name": "kb_search", "content": blob, "error": False}
     )
@@ -1131,7 +1132,7 @@ def test_extract_kb_evidence_from_json_and_multi_tool_message() -> None:
         {
             "doc_id": f"jdoc_{idx}",
             "title": f"JSON Policy {idx}",
-            "content": f"JSON rule {idx}. " + ("B" * 3500),
+            "content": f"JSON rule {idx}. " + ("B" * 6500),
             "score": round(0.95 - idx * 0.04, 3),
         }
         for idx in range(9)
@@ -1557,7 +1558,7 @@ def test_create_resolvedesk_agent_default_and_override_limits(
     default_agent = adapter.create_resolvedesk_agent(tools, "Policy.", model=_FakeModelPort([]))
     assert default_agent._core._limits == CaseLimits(
         max_steps=50,
-        max_tokens=600_000,
+        max_tokens=900_000,
         max_seconds=600.0,
     )
 
@@ -1566,3 +1567,70 @@ def test_create_resolvedesk_agent_default_and_override_limits(
         tools, "Policy.", model=_FakeModelPort([]), limits=custom_limits
     )
     assert custom_agent._core._limits == custom_limits
+
+
+def test_tool_is_write_and_spec_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_tau2_modules(monkeypatch)
+    adapter = _load_script("rd_tau2_adapter", "tau2_resolvedesk_agent.py")
+
+    class _FakeToolType(Enum):
+        READ = "read"
+        THINK = "think"
+        WRITE = "write"
+        GENERIC = "generic"
+
+    class _ToolWithMeta(_FakeToolObj):
+        def __init__(
+            self,
+            name: str,
+            *,
+            tool_type: Any = None,
+            mutates: bool | None = None,
+            has_func: bool = True,
+        ) -> None:
+            super().__init__(name)
+            if has_func:
+                def _fn() -> None:
+                    return None
+
+                if tool_type is not None:
+                    _fn.__tool_type__ = tool_type  # type: ignore[attr-defined]
+                if mutates is not None:
+                    _fn.__mutates_state__ = mutates  # type: ignore[attr-defined]
+                self._func = _fn
+
+    read_str = _ToolWithMeta("read_str", tool_type="READ")
+    think_str = _ToolWithMeta("think_str", tool_type="THINK")
+    missing_meta = _ToolWithMeta("missing_meta")
+    missing_func = _ToolWithMeta("missing_func", has_func=False)
+    write_str = _ToolWithMeta("write_str", tool_type="WRITE")
+    generic_str = _ToolWithMeta("generic_str", tool_type="GENERIC")
+    write_enum = _ToolWithMeta("write_enum", tool_type=_FakeToolType.WRITE)
+    read_enum = _ToolWithMeta("read_enum", tool_type=_FakeToolType.READ)
+    mutates_flag = _ToolWithMeta("mutates_flag", tool_type=_FakeToolType.READ, mutates=True)
+
+    assert adapter._tool_is_write(read_str) is False
+    assert adapter._tool_is_write(think_str) is False
+    assert adapter._tool_is_write(missing_meta) is False
+    assert adapter._tool_is_write(missing_func) is False
+    assert adapter._tool_is_write(read_enum) is False
+    assert adapter._tool_is_write(write_str) is True
+    assert adapter._tool_is_write(generic_str) is True
+    assert adapter._tool_is_write(write_enum) is True
+    assert adapter._tool_is_write(mutates_flag) is True
+
+    default_spec = adapter._tool_spec_from_openai_schema(read_str.openai_schema)
+    assert default_spec.is_write is False
+    write_spec = adapter._tool_spec_from_openai_schema(write_str.openai_schema, is_write=True)
+    assert write_spec.is_write is True
+
+    agent = adapter.create_resolvedesk_agent(
+        [read_enum, write_enum, generic_str, mutates_flag, missing_meta],
+        "Policy.",
+        model=_FakeModelPort([]),
+    )
+    assert agent._core._tools_by_name["read_enum"].is_write is False
+    assert agent._core._tools_by_name["write_enum"].is_write is True
+    assert agent._core._tools_by_name["generic_str"].is_write is True
+    assert agent._core._tools_by_name["mutates_flag"].is_write is True
+    assert agent._core._tools_by_name["missing_meta"].is_write is False

@@ -61,7 +61,7 @@ DEFAULT_PACE_TPM = 200_000
 DEFAULT_MAX_429_RETRIES = 6
 DEFAULT_MAX_NETWORK_RETRIES = 3
 DEFAULT_EVAL_MAX_STEPS = 50
-DEFAULT_EVAL_MAX_TOKENS = 600_000
+DEFAULT_EVAL_MAX_TOKENS = 900_000
 DEFAULT_EVAL_MAX_SECONDS = 600.0
 DEFAULT_HANDOVER_MESSAGE = "A human specialist will assist you shortly."
 KB_TOOL_NAMES: frozenset[str] = frozenset({"kb_search", "grep"})
@@ -982,7 +982,18 @@ class PacedOpenAIModelPort:
             )
 
 
-def _tool_spec_from_openai_schema(schema: dict[str, Any]) -> ToolSpec:
+def _tool_is_write(tool: Any) -> bool:
+    func = getattr(tool, "_func", None)
+    if bool(getattr(func, "__mutates_state__", False)):
+        return True
+    raw_type = getattr(func, "__tool_type__", None)
+    if raw_type is None:
+        return False
+    tool_type = str(raw_type.value if hasattr(raw_type, "value") else raw_type).lower()
+    return tool_type in {"write", "generic"}
+
+
+def _tool_spec_from_openai_schema(schema: dict[str, Any], *, is_write: bool = False) -> ToolSpec:
     fn = schema.get("function", {})
     name = str(fn.get("name") or "")
     description = str(fn.get("description") or "")
@@ -992,7 +1003,7 @@ def _tool_spec_from_openai_schema(schema: dict[str, Any]) -> ToolSpec:
         name=name,
         description=description,
         parameters_schema=params_schema,
-        is_write=False,
+        is_write=is_write,
     )
 
 
@@ -1037,7 +1048,10 @@ def build_tau2_agent_class() -> tuple[type[Any], type[Any]]:
             self.additional_stop_tool_names = additional_stop_tool_names
 
             tool_specs = [
-                _tool_spec_from_openai_schema(tool.openai_schema) for tool in tools
+                _tool_spec_from_openai_schema(
+                    tool.openai_schema, is_write=_tool_is_write(tool)
+                )
+                for tool in tools
             ]
             self._available_tool_names = frozenset(spec.name for spec in tool_specs)
 

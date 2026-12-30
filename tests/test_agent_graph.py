@@ -142,7 +142,7 @@ def test_happy_path_understand_search_decide_reply() -> None:
                     chunk_id="od:1",
                     doc_id="od",
                     title="Overdraft Fees",
-                    text="Standard overdraft fees apply once per day." + ("z" * 2600),
+                    text="Standard overdraft fees apply once per day." + ("z" * 6100),
                     score=0.92,
                     version=1,
                 )
@@ -159,7 +159,7 @@ def test_happy_path_understand_search_decide_reply() -> None:
     assert updated.steps_used == 1
     assert updated.tokens_used == 105
     assert updated.evidence_ids == ["od:1"]
-    assert len(updated.evidence[0].excerpt) == 2500
+    assert len(updated.evidence[0].excerpt) == 6000
     assert updated.search_queries_run == ["overdraft fee limit"]
     assert updated.last_searched_fingerprint == updated.checklist_fingerprint
     assert updated.needs_search is False
@@ -426,7 +426,48 @@ def test_unknown_tool_name_retries_once_and_hands_over_when_repeated() -> None:
     assert isinstance(decision, HandoverDecision)
     assert decision.reason_code == "invalid_model_output"
     assert updated.done is True
-    assert "Unknown tool_name" in model.calls[2][0][-1].content
+    retry_content = model.calls[2][0][-1].content
+    assert "Unknown tool_name" in retry_content
+    assert "Allowed tools:" in retry_content
+    assert "wrapper tool" in retry_content
+
+
+def test_unknown_tool_name_keeps_wrapper_guidance_when_allowed_list_is_long() -> None:
+    many_tools = [
+        ToolSpec(
+            name=f"account_service_operation_{idx:02d}",
+            description="Sample tool.",
+            parameters_schema={"type": "object", "properties": {}},
+            is_write=False,
+        )
+        for idx in range(12)
+    ]
+    assert len(", ".join(tool.name for tool in many_tools)) > 250
+
+    bad_tool_decision = {
+        "kind": "tool_request",
+        "tool_name": "hidden_subtool",
+        "arguments": {},
+        "evidence_ids": [],
+        "rationale": "referenced in policy",
+    }
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(bad_tool_decision),
+            _resp(bad_tool_decision),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=many_tools)
+
+    decision, updated = core.step(new_case_state(), UserMessageEvent(text="Hi"))
+    assert isinstance(decision, HandoverDecision)
+    assert decision.reason_code == "invalid_model_output"
+    assert updated.done is True
+    retry_content = model.calls[2][0][-1].content
+    assert "Unknown tool_name 'hidden_subtool'." in retry_content
+    assert "wrapper tool" in retry_content
+    assert "Allowed tools:" in retry_content
 
 
 def test_max_steps_limit_stops_on_call_four_with_zero_extra_llm_calls() -> None:
