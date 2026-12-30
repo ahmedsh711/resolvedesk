@@ -1,5 +1,6 @@
 """LangGraph-backed agent core workflow with strict contracts and hard limits."""
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -52,7 +53,11 @@ def _canonical_tool_signature(tool_name: str, arguments: dict[str, Any]) -> str:
     serialized = json.dumps(
         arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
-    return f"{tool_name}({serialized})"[:MAX_TOOL_CALL_SIGNATURE_CHARS]
+    raw = f"{tool_name}({serialized})"
+    if len(raw) <= MAX_TOOL_CALL_SIGNATURE_CHARS:
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"{raw[: MAX_TOOL_CALL_SIGNATURE_CHARS - 17]}#{digest}"
 
 
 class _DuplicateReadToolCallError(ValueError):

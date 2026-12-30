@@ -830,3 +830,64 @@ def test_write_tool_is_not_deduplicated_and_read_calls_cap_at_20() -> None:
     assert len(s3.recent_tool_calls) == 20
     assert s3.recent_tool_calls[0] == 'KB_search({"query":"q-1"})'
     assert s3.recent_tool_calls[-1] == 'KB_search({"query":"new-query-20"})'
+
+
+def test_long_distinct_read_tool_calls_do_not_falsely_collide() -> None:
+    tools = [
+        ToolSpec(
+            name="search_policy",
+            description="Search policy documents.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+            is_write=False,
+        )
+    ]
+    shared_prefix = "debit card replacement and international travel policy details " * 4
+    assert len(shared_prefix) > 200
+    query_a = f"{shared_prefix}variant-alpha"
+    query_b = f"{shared_prefix}variant-beta"
+
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "search_policy",
+                    "arguments": {"query": query_a},
+                    "evidence_ids": [],
+                    "rationale": "First long query",
+                }
+            ),
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "search_policy",
+                    "arguments": {"query": query_b},
+                    "evidence_ids": [],
+                    "rationale": "Second long query sharing first 200 chars",
+                }
+            ),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=tools)
+
+    d1, s1 = core.step(new_case_state(), UserMessageEvent(text="Travel question A"))
+    assert isinstance(d1, ToolRequestDecision)
+    assert d1.arguments == {"query": query_a}
+
+    d2, s2 = core.step(
+        s1,
+        ToolResultEvent(call_id="c1", tool_name="search_policy", summary="ok", ok=True),
+    )
+    assert isinstance(d2, ToolRequestDecision)
+    assert d2.arguments == {"query": query_b}
+    assert len(s2.recent_tool_calls) == 2
+    assert all(len(sig) == 200 for sig in s2.recent_tool_calls)
+    assert "#" in s2.recent_tool_calls[0] and "#" in s2.recent_tool_calls[1]
+    assert s2.recent_tool_calls[0] != s2.recent_tool_calls[1]
+    assert len(model.calls) == 4
