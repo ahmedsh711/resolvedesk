@@ -198,3 +198,57 @@ First error logged at `2026-12-27T16:54:34Z` (`2026-12-27 18:54:34.821 +02:00`),
 - `resolvedesk` does not populate per-message `agent_usage` or `agent_cost` in `tau2`'s `results.json`.
 - Free-tier Gemini quota (`500` requests/day for `gemini-3.5-flash-lite`) limits batch size, and intermittent transient network errors / HTTP 503 increase wall time.
 - The 47 `test` tasks remain untouched.
+
+## Follow-up v2 and v2.1 Runs (`2026-12-30`, `$0.00` Free Tier)
+
+After raising `MAX_EVIDENCE_EXCERPT_CHARS` to `2,500`, adding `v2` prompts with duplicate non-write tool call blocking and `2,000`-char observation summaries (`00ddf3c`), and then fixing failed-call signature eviction plus eval-only budgets (`50` steps / `600,000` tokens / `600s`) and dynamic `PROMPT_VERSION` metadata (`d51a504`), four follow-up runs were executed on the same `dev[0]` and `val[0:5]` splits (seed `42`, `$0.00` billed, zero `test` tasks touched).
+
+### Runs Added
+
+| Run | Git commit | Agent | Model | Prompt version | Split / tasks | Exit code | Result | Cost |
+|---|---|---|---|---|---|---|---|---|
+| `phase3_dev1_v2_flash` | `00ddf3c` | `resolvedesk` | `gemini/gemini-3.5-flash` | `v2` (meta wrote stale `v1`) | `dev` (`task_091`) | cancelled | Timed out across 3 free-tier retries (~120–155s each); stopped before evaluation completed. | `$0.00` |
+| `phase3_dev1_v2_lite` | `00ddf3c` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` (meta wrote stale `v1`) | `dev` (`task_091`) | `0` | `1/1` `user_stop`, `16` msgs (vs `52` in `v4`), `2` `KB_search` calls (vs `16`), `0` dupes (vs `4`), `67.77s` (vs `309.61s`, `4.6x` faster), no `max_tokens` hit. Simulated user supplied a wrong DOB (`09/22/1991` vs DB `09/22/2001`), so agent flagged verification failure and handed over (`0/25`). | `$0.00` |
+| `phase3_val5_resolvedesk_v2` | `00ddf3c` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` (meta wrote stale `v1`) | `val` (5 tasks) | `0` | `5/5` `user_stop`, `0` infra errors, `0` leaks, `14m52s` wall time. `Pass^1 = 0/5`, DB `0/5`, actions `11/78`, `KB_search` `24` (`0` dupes), `HOV = 4/5`. Exposed two bugs: failed precondition calls (`"Error: Tool '...' has not been unlocked."`) poisoned `recent_tool_calls` (`task_048`, `task_050`), and `200k` token cap fired early (`task_053`, `task_086`). | `$0.00` (`user_cost` est. `$0.0173178`) |
+| `phase3_val5_resolvedesk_v2_1` | `d51a504` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` | `val` (5 tasks) | `0` | `5/5` `user_stop`, `0` infra errors, `0` leaks, `19m22s` wall time. `Pass^1 = 0/5`, DB `0/5`, actions `13/78`, `KB_search` `16` (`0` dupes), `HOV = 3/5`, **zero** `max_tokens` handovers. | `$0.00` (`user_cost` est. `$0.0222908`) |
+
+### Three-Way Paired `val5` Comparison (`val[0:5]`, seed `42`, `gemini/gemini-3.5-flash-lite`)
+
+| Metric | `phase3_val5_baseline` (`llm_agent`, `e054be0`) | `phase3_val5_resolvedesk_v2` (`00ddf3c`) | `phase3_val5_resolvedesk_v2_1` (`d51a504`) |
+|---|---|---|---|
+| Prompt version (meta) | `v1` | `v2` (meta logged stale `v1`) | `v2` |
+| Evaluated / total tasks | `5 / 5` (`0` infra errors) | `5 / 5` (`0` infra errors) | `5 / 5` (`0` infra errors) |
+| Pass^1 (Wilson 95% CI) | `0 / 5` (`[0.0000, 0.4345]`) | `0 / 5` (`[0.0000, 0.4345]`) | `0 / 5` (`[0.0000, 0.4345]`) |
+| DB match | `0 / 5` | `0 / 5` | `0 / 5` |
+| Action checks (total) | `29 / 78` (`37.2%`) | `11 / 78` (`14.1%`) | `13 / 78` (`16.7%`) |
+| Action checks (by type) | `read 0/1`, `write 17/48`, `generic 12/29` | `read 1/1`, `write 7/48`, `generic 3/29` | `read 0/1`, `write 8/48`, `generic 5/29` |
+| Handover count | `0 / 5` | `4 / 5` (`2` dup-read bug, `2` token cap) | `3 / 5` (`1` dup unlock, `1` policy, `1` unknown tool) |
+| `KB_search` calls (dupes) | `34` (`0`) | `24` (`0`) | `16` (`0`, `-52.9%` vs baseline) |
+| Latency `p50` / `p95` / `sum` | `205.77s` / `425.34s` / `1324.37s` | `176.96s` / `219.72s` / `873.63s` | `243.29s` / `293.56s` / `1113.28s` |
+| `user_cost` est. (`$0.00` billed) | `$0.0317170` | `$0.0173178` | `$0.0222908` |
+| Secret leaks (raw + meta) | `0` | `0` | `0` |
+
+### Per-Task `val5` Comparison
+
+| Task ID | Baseline (`e054be0`) | `resolvedesk v2` (`00ddf3c`) | `resolvedesk v2.1` (`d51a504`) | `v2.1` outcome note |
+|---|---|---|---|---|
+| `task_048` | `14 / 24` (`425.60s`) | `3 / 24` (`148.65s`, dup-read bug) | `6 / 24` (`295.08s`, `write 3/16`) | Handed over after repeating `unlock_discoverable_agent_tool` twice |
+| `task_050` | `7 / 13` (`179.29s`) | `3 / 13` (`114.78s`, dup-read bug) | `5 / 13` (`287.48s`, `write 3/7`) | Completed without handover (`hov=0`) |
+| `task_053` | `5 / 16` (`89.40s`) | `3 / 16` (`221.79s`, `200k` cap) | `1 / 16` (`243.29s`, `write 1/8`) | Conservative `specialized_department_required` handover after verification |
+| `task_086` | `2 / 21` (`424.31s`) | `0 / 21` (`211.45s`, `200k` cap) | `0 / 21` (`150.88s`, `write 0/14`) | Tried calling discoverable tool directly instead of wrapper tool twice; safe handover |
+| `task_101` | `1 / 4` (`205.77s`) | `2 / 4` (`176.96s`, `read 1/1`) | `1 / 4` (`136.55s`, `write 1/3`) | Completed without handover (`hov=0`) |
+
+### Key Findings from `v2` and `v2.1`
+
+- The `v2` anti-loop changes cut `dev[0]` (`task_091`) messages from `52` to `16`, `KB_search` calls from `16` to `2` (`4 -> 0` exact duplicates), and duration from `309.61s` to `67.77s` (`4.6x` faster). On `val5`, `KB_search` calls dropped from `34` (baseline) to `24` (`v2`) to `16` (`v2.1`, `0` duplicates).
+- PR #21 (`d51a504`) eliminated both `max_tokens (200000)` handovers (`2 -> 0`), fixed `prompt_version` metadata logging (`"v2"`), raised `task_048` (`3/24 -> 6/24`) and `task_050` (`3/13 -> 5/13`, no handover), and improved total `val5` actions over `v2` (`11/78 -> 13/78`).
+- Remaining gap vs `llm_agent` baseline (`13/78` vs `29/78`): free-tier `gemini-3.5-flash-lite` still struggled with discoverable-tool wrapper calling (`task_086`) and repeated an already-unlocked tool (`task_048`), while `task_053` handed over conservatively after verification. The agent core rejected invalid tool names safely rather than executing unallowlisted calls.
+- All three `val5` arms scored `Pass^1 = 0/5` on free-tier `gemini-3.5-flash-lite` (`n = 5`, Wilson 95% CI `[0.0000, 0.4345]`).
+
+### Exact Replay Commands (`2026-12-30`)
+
+```powershell
+uv --directory evals run python scripts/run_agent_eval.py --split dev --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 1 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_dev1_v2_lite
+uv --directory evals run python scripts/run_agent_eval.py --split val --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 5 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_val5_resolvedesk_v2
+uv --directory evals run python scripts/run_agent_eval.py --split val --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 5 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_val5_resolvedesk_v2_1
+```
