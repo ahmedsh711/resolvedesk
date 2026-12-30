@@ -400,7 +400,7 @@ def test_event_from_message_dict_handles_user_single_and_multi_tool() -> None:
     empty_user = adapter.event_from_message_dict({"role": "user", "content": None})
     assert empty_user == UserMessageEvent(text="")
 
-    long_text = "x" * 900
+    long_text = "x" * 2400
     single_evt = adapter.event_from_message_dict(
         {
             "role": "tool",
@@ -414,7 +414,7 @@ def test_event_from_message_dict_handles_user_single_and_multi_tool() -> None:
     assert single_evt.call_id == "call_1"
     assert single_evt.tool_name == "lookup_user"
     assert single_evt.ok is False
-    assert len(single_evt.summary) == 600
+    assert len(single_evt.summary) == 2000
 
     multi_evt = adapter.event_from_message_dict(
         {
@@ -434,7 +434,7 @@ def test_event_from_message_dict_handles_user_single_and_multi_tool() -> None:
     assert multi_evt.call_id == "t1,t2"
     assert multi_evt.tool_name == "tool_a,tool_b"
     assert multi_evt.ok is False
-    assert len(multi_evt.summary) <= 600
+    assert len(multi_evt.summary) <= 2000
     assert "[tool_a]" in multi_evt.summary
     assert "[tool_b ERROR] Database timeout" in multi_evt.summary
 

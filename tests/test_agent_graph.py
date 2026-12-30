@@ -633,3 +633,261 @@ def test_step_and_get_saved_state_reject_invalid_thread_id_length() -> None:
         core.get_saved_state("")
     with pytest.raises(ValueError, match="thread_id"):
         core.get_saved_state("a" * 256)
+
+
+def test_duplicate_read_tool_call_retries_and_succeeds_with_new_query() -> None:
+    tools = [
+        ToolSpec(
+            name="KB_search",
+            description="Search policy documents.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+            is_write=False,
+        )
+    ]
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "KB_search",
+                    "arguments": {"query": "PIN lock"},
+                    "evidence_ids": [],
+                    "rationale": "First search",
+                }
+            ),
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "KB_search",
+                    "arguments": {"query": "PIN lock"},
+                    "evidence_ids": [],
+                    "rationale": "Accidental repeat",
+                }
+            ),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "KB_search",
+                    "arguments": {"query": "PIN unlock fraud score"},
+                    "evidence_ids": [],
+                    "rationale": "Refine search terms",
+                }
+            ),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=tools)
+    state = new_case_state()
+
+    d1, s1 = core.step(state, UserMessageEvent(text="My PIN is locked"))
+    assert isinstance(d1, ToolRequestDecision)
+    assert s1.recent_tool_calls == ['KB_search({"query":"PIN lock"})']
+
+    d2, s2 = core.step(
+        s1,
+        ToolResultEvent(call_id="c1", tool_name="KB_search", summary="PIN lock overview", ok=True),
+    )
+    assert isinstance(d2, ToolRequestDecision)
+    assert d2.arguments == {"query": "PIN unlock fraud score"}
+    assert s2.recent_tool_calls == [
+        'KB_search({"query":"PIN lock"})',
+        'KB_search({"query":"PIN unlock fraud score"})',
+    ]
+    retry_prompt = model.calls[4][0][-1].content
+    assert "already executed" in retry_prompt
+    assert 'KB_search({"query":"PIN lock"})' in retry_prompt
+
+
+def test_duplicate_read_tool_call_twice_hands_over_without_looping() -> None:
+    tools = [
+        ToolSpec(
+            name="KB_search",
+            description="Search policy documents.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}},
+                "required": ["query"],
+            },
+            is_write=False,
+        )
+    ]
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "KB_search",
+                    "arguments": {"query": "PIN lock", "top_k": 5},
+                    "evidence_ids": [],
+                    "rationale": "Repeat attempt 1 with reversed key order",
+                }
+            ),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "KB_search",
+                    "arguments": {"top_k": 5, "query": "PIN lock"},
+                    "evidence_ids": [],
+                    "rationale": "Repeat attempt 2",
+                }
+            ),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=tools)
+    seeded = new_case_state().model_copy(
+        update={"recent_tool_calls": ['KB_search({"query":"PIN lock","top_k":5})']}
+    )
+
+    decision, updated = core.step(seeded, UserMessageEvent(text="Still need help"))
+    assert isinstance(decision, HandoverDecision)
+    assert decision.reason_code == "duplicate_tool_call"
+    assert updated.done is True
+    assert updated.steps_used == 0
+    assert len(model.calls) == 3
+    assert "already executed" in model.calls[2][0][-1].content
+
+
+def test_write_tool_is_not_deduplicated_and_read_calls_cap_at_20() -> None:
+    tools = [
+        ToolSpec(
+            name="KB_search",
+            description="Search policy documents.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+            is_write=False,
+        ),
+        ToolSpec(
+            name="lock_card",
+            description="Freeze a card.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"card_id": {"type": "string"}},
+                "required": ["card_id"],
+            },
+            is_write=True,
+        ),
+    ]
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "lock_card",
+                    "arguments": {"card_id": "card-1"},
+                    "evidence_ids": [],
+                    "rationale": "First write proposal",
+                }
+            ),
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "lock_card",
+                    "arguments": {"card_id": "card-1"},
+                    "evidence_ids": [],
+                    "rationale": "Second write proposal allowed for action gate idempotency",
+                }
+            ),
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "KB_search",
+                    "arguments": {"query": "new-query-20"},
+                    "evidence_ids": [],
+                    "rationale": "Cap test",
+                }
+            ),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=tools)
+    seeded = new_case_state().model_copy(
+        update={"recent_tool_calls": [f'KB_search({{"query":"q-{i}"}})' for i in range(20)]}
+    )
+
+    d1, s1 = core.step(seeded, UserMessageEvent(text="Lock card-1"))
+    assert isinstance(d1, ToolRequestDecision)
+    assert d1.tool_name == "lock_card"
+    assert len(s1.recent_tool_calls) == 20
+
+    d2, s2 = core.step(s1, ToolResultEvent(call_id="w1", tool_name="lock_card", summary="ok"))
+    assert isinstance(d2, ToolRequestDecision)
+    assert d2.tool_name == "lock_card"
+    assert len(s2.recent_tool_calls) == 20
+
+    d3, s3 = core.step(s2, ToolResultEvent(call_id="w2", tool_name="lock_card", summary="ok"))
+    assert isinstance(d3, ToolRequestDecision)
+    assert len(s3.recent_tool_calls) == 20
+    assert s3.recent_tool_calls[0] == 'KB_search({"query":"q-1"})'
+    assert s3.recent_tool_calls[-1] == 'KB_search({"query":"new-query-20"})'
+
+
+def test_long_distinct_read_tool_calls_do_not_falsely_collide() -> None:
+    tools = [
+        ToolSpec(
+            name="search_policy",
+            description="Search policy documents.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+            is_write=False,
+        )
+    ]
+    shared_prefix = "debit card replacement and international travel policy details " * 4
+    assert len(shared_prefix) > 200
+    query_a = f"{shared_prefix}variant-alpha"
+    query_b = f"{shared_prefix}variant-beta"
+
+    model = FakeModel(
+        [
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "search_policy",
+                    "arguments": {"query": query_a},
+                    "evidence_ids": [],
+                    "rationale": "First long query",
+                }
+            ),
+            _resp({"checklist": [], "known_facts": {}, "confirmations": {}, "search_query": ""}),
+            _resp(
+                {
+                    "kind": "tool_request",
+                    "tool_name": "search_policy",
+                    "arguments": {"query": query_b},
+                    "evidence_ids": [],
+                    "rationale": "Second long query sharing first 200 chars",
+                }
+            ),
+        ]
+    )
+    core = ResolveDeskAgentCore(model, tools=tools)
+
+    d1, s1 = core.step(new_case_state(), UserMessageEvent(text="Travel question A"))
+    assert isinstance(d1, ToolRequestDecision)
+    assert d1.arguments == {"query": query_a}
+
+    d2, s2 = core.step(
+        s1,
+        ToolResultEvent(call_id="c1", tool_name="search_policy", summary="ok", ok=True),
+    )
+    assert isinstance(d2, ToolRequestDecision)
+    assert d2.arguments == {"query": query_b}
+    assert len(s2.recent_tool_calls) == 2
+    assert all(len(sig) == 200 for sig in s2.recent_tool_calls)
+    assert "#" in s2.recent_tool_calls[0] and "#" in s2.recent_tool_calls[1]
+    assert s2.recent_tool_calls[0] != s2.recent_tool_calls[1]
+    assert len(model.calls) == 4

@@ -9,6 +9,10 @@ from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from resolvedesk_core.decisions import ChecklistItem, Decision
 
+MAX_RECENT_TOOL_CALLS = 20
+MAX_TOOL_CALL_SIGNATURE_CHARS = 200
+MAX_OBSERVATION_SUMMARY_LENGTH = 2_000
+
 
 class EvidenceSnippet(BaseModel):
     """A bounded policy excerpt kept in agent state."""
@@ -25,7 +29,7 @@ class ToolObservation(BaseModel):
 
     tool_name: str
     call_id: str
-    summary: str = Field(max_length=600)
+    summary: str = Field(max_length=MAX_OBSERVATION_SUMMARY_LENGTH)
     ok: bool
 
 
@@ -58,6 +62,7 @@ class CaseState(BaseModel):
     confirmations: dict[str, bool] = Field(default_factory=dict)
     recent_turns: list[dict[str, str]] = Field(default_factory=list)
     tool_observations: list[ToolObservation] = Field(default_factory=list)
+    recent_tool_calls: list[str] = Field(default_factory=list)
     steps_used: int = Field(default=0, ge=0)
     tokens_used: int = Field(default=0, ge=0)
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
@@ -66,6 +71,13 @@ class CaseState(BaseModel):
     needs_search: bool = False
     last_decision: Decision | None = None
     done: bool = False
+
+    @field_validator("recent_tool_calls", mode="after")
+    @classmethod
+    def _bound_recent_tool_calls(cls, value: list[str]) -> list[str]:
+        return [
+            item[:MAX_TOOL_CALL_SIGNATURE_CHARS] for item in value[-MAX_RECENT_TOOL_CALLS:]
+        ]
 
 
 def compute_checklist_fingerprint(checklist: Sequence[ChecklistItem]) -> str:

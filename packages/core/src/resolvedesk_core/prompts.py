@@ -7,14 +7,19 @@ from typing import Any
 
 from resolvedesk_core.decisions import Event, UserMessageEvent
 from resolvedesk_core.ports import ModelMessage, ToolSpec
-from resolvedesk_core.state import CaseLimits, CaseState
+from resolvedesk_core.state import (
+    MAX_RECENT_TOOL_CALLS,
+    MAX_TOOL_CALL_SIGNATURE_CHARS,
+    CaseLimits,
+    CaseState,
+)
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 DEFAULT_MAX_RECENT_TURNS = 8
 DEFAULT_MAX_TOOL_OBSERVATIONS = 10
 DEFAULT_MAX_EVIDENCE_ITEMS = 12
-MAX_OBSERVATION_SUMMARY_CHARS = 600
+MAX_OBSERVATION_SUMMARY_CHARS = 2_000
 MAX_EVIDENCE_EXCERPT_CHARS = 2_500
 MAX_TURN_TEXT_CHARS = 2000
 
@@ -99,6 +104,17 @@ def _bounded_recent_turns(
     ]
 
 
+def _bounded_recent_tool_calls(
+    state: CaseState,
+    *,
+    max_recent_tool_calls: int,
+) -> list[str]:
+    if max_recent_tool_calls <= 0:
+        return []
+    calls = state.recent_tool_calls[-max_recent_tool_calls:]
+    return [call[:MAX_TOOL_CALL_SIGNATURE_CHARS] for call in calls]
+
+
 def _bounded_event(event: Event) -> dict[str, Any]:
     if isinstance(event, UserMessageEvent):
         return {"kind": event.kind, "text": event.text[:MAX_TURN_TEXT_CHARS]}
@@ -118,6 +134,7 @@ def build_understand_messages(
     *,
     max_recent_turns: int = DEFAULT_MAX_RECENT_TURNS,
     max_tool_observations: int = DEFAULT_MAX_TOOL_OBSERVATIONS,
+    max_recent_tool_calls: int = MAX_RECENT_TOOL_CALLS,
 ) -> list[ModelMessage]:
     """Build cache-friendly messages for the understand step."""
     context = {
@@ -127,6 +144,9 @@ def build_understand_messages(
         "recent_turns": _bounded_recent_turns(state, max_recent_turns=max_recent_turns),
         "tool_observations": _bounded_observations(
             state, max_tool_observations=max_tool_observations
+        ),
+        "recent_tool_calls": _bounded_recent_tool_calls(
+            state, max_recent_tool_calls=max_recent_tool_calls
         ),
         "evidence_ids": list(state.evidence_ids),
         "event": _bounded_event(event),
@@ -146,6 +166,7 @@ def build_decide_messages(
     max_recent_turns: int = DEFAULT_MAX_RECENT_TURNS,
     max_tool_observations: int = DEFAULT_MAX_TOOL_OBSERVATIONS,
     max_evidence_items: int = DEFAULT_MAX_EVIDENCE_ITEMS,
+    max_recent_tool_calls: int = MAX_RECENT_TOOL_CALLS,
 ) -> list[ModelMessage]:
     """Build cache-friendly messages for the decide step."""
     effective_limits = limits if limits is not None else CaseLimits()
@@ -166,6 +187,9 @@ def build_decide_messages(
         ],
         "tool_observations": _bounded_observations(
             state, max_tool_observations=max_tool_observations
+        ),
+        "recent_tool_calls": _bounded_recent_tool_calls(
+            state, max_recent_tool_calls=max_recent_tool_calls
         ),
         "recent_turns": _bounded_recent_turns(state, max_recent_turns=max_recent_turns),
         "budget": {
