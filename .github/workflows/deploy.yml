@@ -6,9 +6,6 @@ on:
       - "infra/**"
       - "apps/api/Dockerfile"
       - ".github/workflows/deploy.yml"
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
