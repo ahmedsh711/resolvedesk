@@ -1055,3 +1055,9 @@ def test_failed_read_tool_removes_only_last_matching_signature() -> None:
         ToolResultEvent(call_id="c3", tool_name="", summary="Error: temp", ok=False),
     )
     assert blank_name.recent_tool_calls == [sig_a, sig_b]
+
+    absent = core._append_event(
+        state.model_copy(update={"recent_tool_calls": [sig_b]}),
+        ToolResultEvent(call_id="c4", tool_name="read_account", summary="Error: temp", ok=False),
+    )
+    assert absent.recent_tool_calls == [sig_b]

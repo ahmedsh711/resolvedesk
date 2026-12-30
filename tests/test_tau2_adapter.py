@@ -510,6 +510,19 @@ def test_event_from_message_dict_treats_error_prefix_as_not_ok() -> None:
     )
     assert isinstance(multi_err, ToolResultEvent)
     assert multi_err.ok is False
+    assert "[x ERROR] Error: Tool 'x' has not been unlocked." in multi_err.summary
+
+    assert (
+        adapter.extract_kb_evidence_from_tool_message(
+            {
+                "role": "tool",
+                "tool_name": "KB_search",
+                "content": "Error: Tool 'KB_search' unavailable.",
+                "error": False,
+            }
+        )
+        == ([], "")
+    )
 
     multi_ok = adapter.event_from_message_dict(
         {

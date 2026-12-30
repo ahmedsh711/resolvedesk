@@ -214,7 +214,7 @@ def _tool_result_is_ok(message: dict[str, Any]) -> bool:
 def _format_single_tool_summary(message: dict[str, Any]) -> str:
     content = "" if message.get("content") is None else str(message.get("content"))
     label = str(message.get("tool_name") or message.get("name") or message.get("id") or "tool")
-    status = " ERROR" if bool(message.get("error", False)) else ""
+    status = "" if _tool_result_is_ok(message) else " ERROR"
     return f"[{label}{status}] {content}"
 
 
@@ -559,7 +559,7 @@ def extract_kb_evidence_from_tool_message(
     for item in items:
         label = str(item.get("tool_name") or item.get("name") or "").strip()
         tool_key = label.lower()
-        is_error = bool(item.get("error", False))
+        is_error = not _tool_result_is_ok(item)
         content = "" if item.get("content") is None else str(item.get("content"))
 
         if tool_key not in KB_TOOL_NAMES:
