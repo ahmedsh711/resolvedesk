@@ -72,7 +72,8 @@ All 4 CloudWatch alarms defined in `infra/modules/alarms/main.tf` have matching 
 | Lever | Implementation | Effect |
 |---|---|---|
 | Prompt caching layout | Stable system/policy instructions placed before dynamic case state in `prompts/understand_v1.md` and `prompts/agent_v1.md` | Maximizes prefix cache hit rate on providers supporting prompt caching |
-| Bounded context window | `<= 12` evidence items, `<= 8` recent turns, `<= 500` char excerpts (raised to `<= 2,500` in commit `425d138`), `<= 600` char tool observations | Prevents unbounded input token growth across long chats |
+| Bounded context window | `<= 12` evidence items, `<= 8` recent turns, `<= 500` char excerpts (raised to `<= 2,500` in `425d138`, `<= 6,000` in `82d1d8d`), `<= 600` char tool observations (raised to `<= 2,000` in `020eabd`) | Prevents unbounded input token growth across long chats |
+| Cold-start import optimization | Lazy-loaded `presidio_anonymizer` in `apps/api/src/resolvedesk_api/pii_masking.py` (`14eb277`) | Cuts warm fresh-subprocess Python import time from `10.22s` to `3.90s` (`-61.9%`) |
 | Model choice | `gemini/gemini-3.5-flash-lite` free tier for dev/val (`$0.00` billed) | Paid reference estimate: ~`$0.17`/task (`25` calls × `8k` input / `300` output tokens at `$0.62` / `$1.85` per 1M tokens) |
 | Tracing free-tier cap | Deterministic SHA-256 sampler (`LANGFUSE_SAMPLE_RATE`) on `trace_id` | Keeps Langfuse cloud usage within `50,000` free units/month by sampling whole turns |
 | Demo spend caps | `daily_usage` table (`max_daily_requests`, `max_daily_spend_microusd`) + per-actor sliding-window limiter | Stops public demo traffic cleanly with `429` before runaway bills |
@@ -86,4 +87,4 @@ For an active demo deployment, sample a small weekly batch of flagged or handed-
 ## 7. Real Model Load Test Status
 
 - Live-model load testing against Gemini/OpenRouter/Bedrock: `not measured` (kept at `$0.00` free tier to stay within daily request quotas and avoid paid spend).
-- CloudWatch alarm firing drill and live AWS Lambda rollback timing: `not measured` (no AWS resources deployed pending explicit owner approval).
+- CloudWatch alarm firing drill and live AWS Lambda rollback timing: `not measured` (AWS `dev` was verified and torn down to `$0.00/day`; alarm firing and rollback drill await a future manual deploy).

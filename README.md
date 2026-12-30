@@ -2,12 +2,12 @@
 
 ResolveDesk is an AI customer service agent for a fictional bank (Release 1 is chat only; Release 2 Arabic and voice requires explicit approval).
 
-- **Live link:** `not deployed yet` (Terraform and the Docker API container are verified locally; awaiting deployment approval)
+- **AWS deployment:** Live-verified on AWS `dev` (CloudFront + S3 + Cognito PKCE + Lambda `1769 MB` outside VPC + Neon Free Postgres `18.7` / `pgvector 0.8.7`, `health=ok ready=ok`) and torn down cleanly to **`$0.00/day`** when idle. Deployments run only via manual GitHub Actions `workflow_dispatch`.
 - **Demo video:** `not recorded yet` (3-minute local walkthrough script in [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md))
 
 ## Results
 
-Every metric below comes from committed reports in `evals/results/`. Total spend to date is `$0.00`. The 47 held-out `test` tasks in `evals/splits/banking_knowledge_v1.json` have not been read, inspected, or run.
+Every metric below comes from committed reports in `evals/results/` and CI runs on GitHub Actions. Total model evaluation spend to date is `$0.00`. None of the 47 held-out `test` task IDs or transcripts in `evals/splits/banking_knowledge_v1.json` have been read or inspected.
 
 ### Retrieval (`dev`, `n=30`, `$0.00`, local ONNX CPU)
 
@@ -37,8 +37,23 @@ Sources: [`evals/results/baseline_summary.md`](evals/results/baseline_summary.md
 |---|---:|---|---|---|---:|---|---|
 | `dev[0:10]` BM25 baseline (`llm_agent`) | `9 / 10` | `0/9` (`0.0%`) | `[0.0%, 29.9%]` | `1/9` (`11.1%`) | `9/73` (`12.3%`); write `7/52` (`13.5%`) | `118.37s` / `924.90s` | `task_066` hit `500` req/day cap |
 | `val[0:5]` baseline (`llm_agent`) | `5 / 5` | `0/5` (`0.00%`) | `[0.0000, 0.4345]` | `0/5` (`0.0%`) | `29/78` (`37.2%`) | `205.77s` / `425.34s` | `3,237,220` agent input tokens |
-| `val[0:5]` `resolvedesk` (paired) | `0 / 5` | `not measured` | `not measured` | `not measured` | `not measured` | `not measured` | Hit `500` req/day cap during `task_048`; excerpt cap raised to `2,500` chars ahead of next quota reset |
-| Held-out `test` (`n=47`) | `0 / 47` | `not measured` | `not measured` | `not measured` | `not measured` | `not measured` | Untouched until explicit freeze approval |
+| `val[0:5]` `resolvedesk` `v1` (paired) | `0 / 5` | `not measured` | `not measured` | `not measured` | `not measured` | `not measured` | Hit `500` req/day cap during `task_048` (`e054be0`) |
+| `val[0:5]` `resolvedesk` `v2` (paired) | `5 / 5` | `0/5` (`0.00%`) | `[0.0000, 0.4345]` | `0/5` (`0.0%`) | `11/78` (`14.1%`) | `176.96s` / `219.72s` | `24` `KB_search` (`0` dupes); `4/5` handovers (`2` failed-call dup bug, `2` `200k` token cap) |
+| `val[0:5]` `resolvedesk` `v2.1` (paired) | `5 / 5` | `0/5` (`0.00%`) | `[0.0000, 0.4345]` | `0/5` (`0.0%`) | `13/78` (`16.7%`) | `243.29s` / `293.56s` | `16` `KB_search` (`0` dupes, `-52.9%` vs baseline), `0` token-cap hits, `3/5` handovers |
+| `val[0:5]` `resolvedesk` `v2.2` (paired) | `0 / 5` | `not measured` | `not measured` | `not measured` | `not measured` | `not measured` | `6,000`-char excerpts + wrapper guidance + `is_write` mapping (`82d1d8d`); hit `500` req/day cap, awaits reset |
+| Held-out `test` (`n=47`, tag `v1.0.0`) | `18 / 47` baseline | `not measured` | `not measured` | `not measured` | `not measured` | `not measured` | Paused at `500` req/day free cap on frozen `v1.0.0` (`23b6ca5`); zero test IDs or transcripts inspected |
+
+### Verification and Operational Checks
+
+| Check | Result | Notes |
+|---|---|---|
+| CI `pytest` (PR #23, `82d1d8d`) | **`552 / 552`** (`55.73s`, `0` warnings) | Includes 20 live Postgres 17 + `pgvector` Testcontainers tests |
+| Playwright Chromium E2E | **`3 / 3`** (`10.5s`) | Dispute flow, `$250` block + `$35` refusal, handover + staff + audit |
+| Import boundary (`import-linter`) | `1 kept, 0 broken` | `packages/core` free of web, cloud, DB, and tracing imports |
+| Secret scan (`gitleaks`) | `0` leaks | Pre-commit and CI gated |
+| Lazy Presidio warm import (`14eb277`) | `10.22s -> 3.90s` (`-61.9%`) | Fresh subprocess; `presidio_loaded=False` on clean messages |
+| Live Docker + PG17 (`981 MB`) | `550` reqs, `0.00%` fail, p95 `340 ms` | Non-root UID `10001`, Alembic `0001->0004`, SSE smoke verified |
+| Neon PG `18.7` policy seed (`f213d5c`) | `6` docs / `6` chunks | Seeded on both `dev` and `production` branches (`pgvector 0.8.7`) |
 
 ### Local API Load Test (`Locust 2.48.0`, 10 Users, 20s, Demo Model, `$0.00`)
 
@@ -106,7 +121,7 @@ $env:UV_SYSTEM_CERTS = "true" # Windows with Avast, if needed
 uv sync --locked
 ```
 
-`evals/` is a separate `uv` project with its own lockfile so benchmark dependencies stay out of the product environment (`uv --directory evals sync --extra knowledge`).
+`evals/` is a separate `uv` project with its own lockfile so benchmark dependencies stay out of the product environment (`uv --directory evals sync`).
 
 ### Local Demo API and Next.js Static Site
 
@@ -164,11 +179,11 @@ Postgres integration tests use Testcontainers (`pgvector/pgvector:1.0.0-pg17`) a
 
 ## Evaluation Method and Limits
 
-- **Fixed split:** The 97 `tau2-bench` v2.0.0 `banking_knowledge` tasks are split once with `seed=42` into `30` `dev`, `20` `val`, and `47` `test` IDs in [`evals/splits/banking_knowledge_v1.json`](evals/splits/banking_knowledge_v1.json). The 47 `test` tasks remain untouched until explicit release-freeze approval.
+- **Fixed split:** The 97 `tau2-bench` v2.0.0 `banking_knowledge` tasks are split once with `seed=42` into `30` `dev`, `20` `val`, and `47` `test` IDs in [`evals/splits/banking_knowledge_v1.json`](evals/splits/banking_knowledge_v1.json). On frozen tag `v1.0.0`, `18/47` baseline runs completed via opaque index batching; zero `test` task IDs or transcripts have been read or inspected.
 - **Statistics:** Small sample results report Wilson 95% confidence intervals. The freeze-gated final runner (`evals/scripts/run_final_test.py`, added in the final evaluation harness branch) computes paired bootstrap confidence intervals for baseline vs final comparisons.
 - **Public benchmark overlap:** `tau2-bench` is public, so model providers and embedding models may have seen task or policy text during training.
 - **Communicate scorer:** Evaluation runs use `--communicate-scorer substring` to keep spend at `$0.00`, which differs from the benchmark default semantic judge (`gpt-5.5`).
-- **Free-tier quota limit:** `gemini/gemini-3.5-flash-lite` enforces a `500` requests/day cap on the free tier, which stopped `task_066` in `dev[0:10]` and stopped `resolvedesk` during `task_048` in `val[0:5]`.
+- **Free-tier quota limit:** `gemini/gemini-3.5-flash-lite` enforces a `500` requests/day cap on the free tier, which stopped `task_066` in `dev[0:10]`, `v1`/`v2.2` `val[0:5]` runs, and the frozen `v1.0.0` held-out test after `18/47` baseline sims.
 - **Usage reporting caveat:** `resolvedesk` leaves `agent_usage` and `agent_cost` as `null` in `tau2`'s `results.json`; per-task user-simulator estimates are reported separately.
 - **Retrieval query shape:** Retrieval benchmarks passed full `user_scenario.instructions` (median `579.5` words) to `eval_retrieval.py`; short chat-turn query recall has not been re-measured yet.
 
@@ -187,7 +202,7 @@ Postgres integration tests use Testcontainers (`pgvector/pgvector:1.0.0-pg17`) a
 
 ## What I Would Improve Next
 
-1. Re-run the paired `val[0:5]` (and full `val`) comparison after Gemini's daily quota resets, using the raised `2,500`-character evidence excerpt cap to prevent mid-sentence protocol truncation.
-2. Freeze a release tag and run the 47 held-out `test` tasks once with paired bootstrap confidence intervals.
-3. Deploy the validated Terraform stacks to AWS, run a live-model load test, verify CloudWatch alarm firing, and time a rollback drill.
+1. Re-run `phase3_val5_resolvedesk_v2_2` (`82d1d8d`) after the Gemini daily quota resets to measure the `6,000`-char excerpt cap, wrapper-tool guidance, and `is_write` metadata mapping.
+2. Freeze tag `v1.1.0` after `v2.2` validation, then finish the held-out 47-task paired `test` comparison with paired bootstrap confidence intervals.
+3. On a future manual AWS deploy, run a live-model load test, verify CloudWatch alarm firing, and time a rollback drill before tearing back down to `$0.00/day`.
 4. Start Release 2 (Arabic text and voice, including multilingual retrieval evaluation) only after explicit approval.

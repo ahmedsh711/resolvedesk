@@ -199,9 +199,9 @@ First error logged at `2026-12-27T16:54:34Z` (`2026-12-27 18:54:34.821 +02:00`),
 - Free-tier Gemini quota (`500` requests/day for `gemini-3.5-flash-lite`) limits batch size, and intermittent transient network errors / HTTP 503 increase wall time.
 - The 47 `test` tasks remain untouched.
 
-## Follow-up v2 and v2.1 Runs (`2026-12-30`, `$0.00` Free Tier)
+## Follow-up v2, v2.1, and v2.2 Runs (`2026-12-30`, `$0.00` Free Tier)
 
-After raising `MAX_EVIDENCE_EXCERPT_CHARS` to `2,500`, adding `v2` prompts with duplicate non-write tool call blocking and `2,000`-char observation summaries (`00ddf3c`), and then fixing failed-call signature eviction plus eval-only budgets (`50` steps / `600,000` tokens / `600s`) and dynamic `PROMPT_VERSION` metadata (`d51a504`), four follow-up runs were executed on the same `dev[0]` and `val[0:5]` splits (seed `42`, `$0.00` billed, zero `test` tasks touched).
+After raising `MAX_EVIDENCE_EXCERPT_CHARS` to `2,500`, adding `v2` prompts with duplicate non-write tool call blocking and `2,000`-char observation summaries (`00ddf3c`), fixing failed-call signature eviction plus eval-only budgets (`50` steps / `600,000` tokens / `600s`) and dynamic `PROMPT_VERSION` metadata (`d51a504`), and then raising `MAX_EVIDENCE_EXCERPT_CHARS` to `6,000` with generic wrapper-tool guidance, `is_write` metadata mapping, and `900,000` eval token cap (`82d1d8d`), five follow-up runs were executed on the same `dev[0]` and `val[0:5]` splits (seed `42`, `$0.00` billed, zero `test` tasks touched).
 
 ### Runs Added
 
@@ -211,6 +211,7 @@ After raising `MAX_EVIDENCE_EXCERPT_CHARS` to `2,500`, adding `v2` prompts with 
 | `phase3_dev1_v2_lite` | `00ddf3c` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` (meta wrote stale `v1`) | `dev` (`task_091`) | `0` | `1/1` `user_stop`, `16` msgs (vs `52` in `v4`), `2` `KB_search` calls (vs `16`), `0` dupes (vs `4`), `67.77s` (vs `309.61s`, `4.6x` faster), no `max_tokens` hit. Simulated user supplied a wrong DOB (`09/22/1991` vs DB `09/22/2001`), so agent flagged verification failure and handed over (`0/25`). | `$0.00` |
 | `phase3_val5_resolvedesk_v2` | `00ddf3c` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` (meta wrote stale `v1`) | `val` (5 tasks) | `0` | `5/5` `user_stop`, `0` infra errors, `0` leaks, `14m52s` wall time. `Pass^1 = 0/5`, DB `0/5`, actions `11/78`, `KB_search` `24` (`0` dupes), `HOV = 4/5`. Exposed two bugs: failed precondition calls (`"Error: Tool '...' has not been unlocked."`) poisoned `recent_tool_calls` (`task_048`, `task_050`), and `200k` token cap fired early (`task_053`, `task_086`). | `$0.00` (`user_cost` est. `$0.0173178`) |
 | `phase3_val5_resolvedesk_v2_1` | `d51a504` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` | `val` (5 tasks) | `0` | `5/5` `user_stop`, `0` infra errors, `0` leaks, `19m22s` wall time. `Pass^1 = 0/5`, DB `0/5`, actions `13/78`, `KB_search` `16` (`0` dupes), `HOV = 3/5`, **zero** `max_tokens` handovers. | `$0.00` (`user_cost` est. `$0.0222908`) |
+| `phase3_val5_resolvedesk_v2_2` | `82d1d8d` | `resolvedesk` | `gemini/gemini-3.5-flash-lite` | `v2` | `val` (5 tasks) | `1` | Blocked by Gemini free-tier daily quota (`500` req/day, `retryDelay: 60294s`, resets ~`2026-12-31T08:00Z`) after `503` retries on `task_048`; `0/5` evaluated (`5` infra errors), `0` leaks. Re-run after reset. | `$0.00` |
 
 ### Three-Way Paired `val5` Comparison (`val[0:5]`, seed `42`, `gemini/gemini-3.5-flash-lite`)
 
@@ -251,4 +252,5 @@ After raising `MAX_EVIDENCE_EXCERPT_CHARS` to `2,500`, adding `v2` prompts with 
 uv --directory evals run python scripts/run_agent_eval.py --split dev --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 1 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_dev1_v2_lite
 uv --directory evals run python scripts/run_agent_eval.py --split val --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 5 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_val5_resolvedesk_v2
 uv --directory evals run python scripts/run_agent_eval.py --split val --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 5 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_val5_resolvedesk_v2_1
+uv --directory evals run python scripts/run_agent_eval.py --split val --agent resolvedesk --agent-llm gemini/gemini-3.5-flash-lite --user-llm gemini/gemini-3.5-flash-lite --num-tasks 5 --seed 42 --max-concurrency 1 --pace-rpm 12 --pace-tpm 200000 --save-to phase3_val5_resolvedesk_v2_2
 ```
