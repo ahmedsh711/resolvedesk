@@ -1,5 +1,6 @@
 """LangGraph-backed agent core workflow with strict contracts and hard limits."""
 
+import json
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -34,6 +35,8 @@ from resolvedesk_core.prompts import (
     load_prompt_template,
 )
 from resolvedesk_core.state import (
+    MAX_RECENT_TOOL_CALLS,
+    MAX_TOOL_CALL_SIGNATURE_CHARS,
     CaseLimits,
     CaseState,
     EvidenceSnippet,
@@ -42,6 +45,18 @@ from resolvedesk_core.state import (
 )
 
 _MAX_RETRY_ERROR_CHARS = 400
+
+
+def _canonical_tool_signature(tool_name: str, arguments: dict[str, Any]) -> str:
+    """Return a bounded canonical signature string for a tool call."""
+    serialized = json.dumps(
+        arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return f"{tool_name}({serialized})"[:MAX_TOOL_CALL_SIGNATURE_CHARS]
+
+
+class _DuplicateReadToolCallError(ValueError):
+    """Raised when a model repeats an identical non-write tool call."""
 
 
 def _validate_thread_id(thread_id: str) -> None:
@@ -104,7 +119,8 @@ class ResolveDeskAgentCore:
     ) -> None:
         self._model = model
         self._tools = tuple(tools)
-        self._allowed_tool_names = frozenset(tool.name for tool in self._tools)
+        self._tools_by_name = {tool.name: tool for tool in self._tools}
+        self._allowed_tool_names = frozenset(self._tools_by_name.keys())
         self._retriever = retriever
         self._limits = limits if limits is not None else CaseLimits()
         self._search_top_k = search_top_k
@@ -390,6 +406,7 @@ class ResolveDeskAgentCore:
         tokens_used = case_state.tokens_used
         decision: Decision | None = None
         last_error = ""
+        handover_reason = "invalid_model_output"
 
         for attempt in range(2):
             response = self._model.generate(messages, response_schema=schema)
@@ -398,17 +415,41 @@ class ResolveDeskAgentCore:
             )
             try:
                 candidate = parse_decision_json(response.content)
-                if (
-                    isinstance(candidate, ToolRequestDecision)
-                    and candidate.tool_name not in self._allowed_tool_names
-                ):
-                    allowed = ", ".join(sorted(self._allowed_tool_names)) or "(none)"
-                    raise ValueError(
-                        f"Unknown tool_name {candidate.tool_name!r}. Allowed tools: {allowed}."
-                    )
+                if isinstance(candidate, ToolRequestDecision):
+                    tool_spec = self._tools_by_name.get(candidate.tool_name)
+                    if tool_spec is None:
+                        allowed = ", ".join(sorted(self._allowed_tool_names)) or "(none)"
+                        raise ValueError(
+                            f"Unknown tool_name {candidate.tool_name!r}. Allowed tools: {allowed}."
+                        )
+                    if not tool_spec.is_write:
+                        signature = _canonical_tool_signature(
+                            candidate.tool_name, candidate.arguments
+                        )
+                        if signature in case_state.recent_tool_calls:
+                            raise _DuplicateReadToolCallError(
+                                f"Read/search tool call {signature} was already executed. "
+                                "Do not repeat it; choose different search terms, call a "
+                                "different tool, reply using existing evidence, or hand over."
+                            )
                 decision = candidate
                 break
+            except _DuplicateReadToolCallError as exc:
+                handover_reason = "duplicate_tool_call"
+                last_error = str(exc)[:_MAX_RETRY_ERROR_CHARS]
+                if attempt == 0:
+                    messages = [
+                        *messages,
+                        ModelMessage(
+                            role="user",
+                            content=(
+                                f"Duplicate tool call: {last_error} "
+                                "Return only valid JSON matching the schema."
+                            ),
+                        ),
+                    ]
             except ValueError as exc:
+                handover_reason = "invalid_model_output"
                 last_error = str(exc)[:_MAX_RETRY_ERROR_CHARS]
                 if attempt == 0:
                     messages = [
@@ -423,9 +464,14 @@ class ResolveDeskAgentCore:
                     ]
 
         if decision is None:
+            summary_prefix = (
+                "Decide step repeated a duplicate read tool call twice"
+                if handover_reason == "duplicate_tool_call"
+                else "Decide step failed validation twice"
+            )
             handover = _make_handover(
-                "invalid_model_output",
-                f"Decide step failed validation twice: {last_error}",
+                handover_reason,
+                f"{summary_prefix}: {last_error}",
                 "I ran into an internal issue and am passing your request to a human specialist.",
                 case_state.evidence_ids,
             )
@@ -438,15 +484,22 @@ class ResolveDeskAgentCore:
             0.0, self._clock() - state["step_started_at"]
         )
         recent_turns = case_state.recent_turns
+        recent_tool_calls = case_state.recent_tool_calls
         if isinstance(decision, ReplyDecision):
             turns = [
                 *recent_turns,
                 {"role": "assistant", "text": decision.message[:MAX_TURN_TEXT_CHARS]},
             ]
             recent_turns = turns[-self._max_recent_turns :] if self._max_recent_turns > 0 else []
+        elif isinstance(decision, ToolRequestDecision):
+            tool_spec = self._tools_by_name[decision.tool_name]
+            if not tool_spec.is_write:
+                signature = _canonical_tool_signature(decision.tool_name, decision.arguments)
+                recent_tool_calls = [*recent_tool_calls, signature][-MAX_RECENT_TOOL_CALLS:]
         next_state = case_state.model_copy(
             update={
                 "recent_turns": recent_turns,
+                "recent_tool_calls": recent_tool_calls,
                 "steps_used": case_state.steps_used + 1,
                 "tokens_used": tokens_used,
                 "elapsed_seconds": elapsed,

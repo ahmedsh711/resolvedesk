@@ -47,14 +47,22 @@ def _sample_tools() -> list[ToolSpec]:
 
 
 def test_prompt_version_and_load_real_templates() -> None:
-    assert PROMPT_VERSION == "v1"
+    assert PROMPT_VERSION == "v2"
     prompts_dir = default_prompts_dir()
     assert prompts_dir.is_dir()
 
     understand_tpl = load_prompt_template(f"understand_{PROMPT_VERSION}")
     agent_tpl = load_prompt_template(f"agent_{PROMPT_VERSION}")
     assert "checklist" in understand_tpl
+    assert "recent_tool_calls" in understand_tpl
     assert "tool_request" in agent_tpl
+    assert "recent_tool_calls" in agent_tpl
+
+    # v1 prompt files remain intact and explicitly loadable for reproducibility.
+    understand_v1 = load_prompt_template("understand_v1")
+    agent_v1 = load_prompt_template("agent_v1")
+    assert "checklist" in understand_v1
+    assert "tool_request" in agent_v1
 
 
 @pytest.mark.parametrize(
@@ -120,7 +128,7 @@ def test_format_tools_block_is_deterministic_across_order() -> None:
 
 def test_understand_messages_keep_static_system_prefix_and_bound_context() -> None:
     tpl = load_prompt_template(f"understand_{PROMPT_VERSION}")
-    long_summary = "x" * 900
+    long_summary = "x" * 2400
     turns = [{"role": "user", "text": f"turn-{i}"} for i in range(12)]
     obs = [
         ToolObservation.model_construct(
@@ -131,6 +139,7 @@ def test_understand_messages_keep_static_system_prefix_and_bound_context() -> No
         )
         for i in range(14)
     ]
+    recent_calls = [f"KB_search({{\"query\":\"topic-{i}-{'z' * 210}\"}})" for i in range(25)]
     evidence = [
         EvidenceSnippet(
             chunk_id=f"doc:{i}",
@@ -142,13 +151,14 @@ def test_understand_messages_keep_static_system_prefix_and_bound_context() -> No
         for i in range(3)
     ]
 
-    state_turn_1 = new_case_state(case_id="case-1", thread_id="thread-1").model_copy(
-        update={
-            "recent_turns": turns,
-            "tool_observations": obs,
-            "evidence": evidence,
-            "evidence_ids": [item.chunk_id for item in evidence],
-        }
+    state_turn_1 = CaseState.model_construct(
+        case_id="case-1",
+        thread_id="thread-1",
+        recent_turns=turns,
+        tool_observations=obs,
+        recent_tool_calls=recent_calls,
+        evidence=evidence,
+        evidence_ids=[item.chunk_id for item in evidence],
     )
     state_turn_2 = state_turn_1.model_copy(
         update={
@@ -179,7 +189,10 @@ def test_understand_messages_keep_static_system_prefix_and_bound_context() -> No
     assert payload_1["recent_turns"][0]["text"] == "turn-4"
     assert len(payload_1["tool_observations"]) == 10
     assert payload_1["tool_observations"][0]["call_id"] == "c-4"
-    assert all(len(item["summary"]) == 600 for item in payload_1["tool_observations"])
+    assert all(len(item["summary"]) == 2000 for item in payload_1["tool_observations"])
+    assert len(payload_1["recent_tool_calls"]) == 20
+    assert payload_1["recent_tool_calls"][0].startswith('KB_search({"query":"topic-5-')
+    assert all(len(item) == 200 for item in payload_1["recent_tool_calls"])
 
 
 def test_decide_messages_keep_static_system_prefix_and_bound_context() -> None:
@@ -199,19 +212,21 @@ def test_decide_messages_keep_static_system_prefix_and_bound_context() -> None:
         ToolObservation.model_construct(
             tool_name="get_balance",
             call_id=f"c-{i}",
-            summary="s" * 800,
+            summary="s" * 2400,
             ok=True,
         )
         for i in range(13)
     ]
     turns = [{"role": "user", "text": f"t-{i}"} for i in range(11)]
+    recent_calls = [f"lookup({i})" for i in range(25)]
 
-    state_1 = CaseState(
+    state_1 = CaseState.model_construct(
         case_id="case-1",
         thread_id="thread-1",
         evidence=evidence,
         evidence_ids=[e.chunk_id for e in evidence],
         tool_observations=obs,
+        recent_tool_calls=recent_calls,
         recent_turns=turns,
         steps_used=2,
         tokens_used=1200,
@@ -236,7 +251,10 @@ def test_decide_messages_keep_static_system_prefix_and_bound_context() -> None:
     assert len(payload_1["evidence"]) == 12
     assert all(len(item["excerpt"]) == 2500 for item in payload_1["evidence"])
     assert len(payload_1["tool_observations"]) == 10
-    assert all(len(item["summary"]) == 600 for item in payload_1["tool_observations"])
+    assert all(len(item["summary"]) == 2000 for item in payload_1["tool_observations"])
+    assert len(payload_1["recent_tool_calls"]) == 20
+    assert payload_1["recent_tool_calls"][0] == "lookup(5)"
+    assert payload_1["recent_tool_calls"][-1] == "lookup(24)"
     assert len(payload_1["recent_turns"]) == 8
     assert payload_1["budget"] == {"remaining_steps": 8, "remaining_tokens": 3800}
 
@@ -264,10 +282,10 @@ def test_understand_messages_clip_oversized_events_and_recent_turns() -> None:
     tool_msgs = build_understand_messages(
         tpl,
         state,
-        ToolResultEvent(call_id="c-1", tool_name="get_balance", summary="r" * 900, ok=True),
+        ToolResultEvent(call_id="c-1", tool_name="get_balance", summary="r" * 2400, ok=True),
     )
     tool_payload = json.loads(tool_msgs[1].content)
-    assert len(tool_payload["event"]["summary"]) == 600
+    assert len(tool_payload["event"]["summary"]) == 2000
     assert len(tool_payload["recent_turns"][0]["text"]) == 2000
 
     decide_msgs = build_decide_messages(load_prompt_template(f"agent_{PROMPT_VERSION}"), [], state)

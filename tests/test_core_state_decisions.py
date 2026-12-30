@@ -272,18 +272,29 @@ class TestCaseLimitsAndState:
         obs = ToolObservation(
             tool_name="get_balance",
             call_id="call-1",
-            summary="y" * 600,
+            summary="y" * 2000,
             ok=True,
         )
-        assert len(obs.summary) == 600
+        assert len(obs.summary) == 2000
 
         with pytest.raises(ValidationError):
             ToolObservation(
                 tool_name="get_balance",
                 call_id="call-1",
-                summary="y" * 601,
+                summary="y" * 2001,
                 ok=True,
             )
+
+    def test_recent_tool_calls_bounded_in_case_state(self) -> None:
+        fresh = new_case_state()
+        assert fresh.recent_tool_calls == []
+
+        raw_calls = [f"KB_search({{\"q\":\"{i}-{'x' * 220}\"}})" for i in range(25)]
+        state = CaseState(recent_tool_calls=raw_calls)
+        assert len(state.recent_tool_calls) == 20
+        assert state.recent_tool_calls[0].startswith('KB_search({"q":"5-')
+        assert state.recent_tool_calls[-1].startswith('KB_search({"q":"24-')
+        assert all(len(entry) == 200 for entry in state.recent_tool_calls)
 
     def test_checklist_fingerprint_stability_and_sensitivity(self) -> None:
         a = ChecklistItem(id="1", description="Verify Identity", status="open")
