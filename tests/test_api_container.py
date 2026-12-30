@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import re
 from pathlib import Path
 from types import ModuleType
@@ -356,3 +357,95 @@ def test_smoke_uses_env_bearer_token_and_never_leaks_on_failure(
     assert "returned status 401" in auth_fail_captured.err
     assert sentinel not in auth_fail_captured.out
     assert sentinel not in auth_fail_captured.err
+
+
+def test_smoke_default_timeout_is_30_seconds() -> None:
+    smoke = _load_smoke_module()
+    args = smoke.build_parser().parse_args(["--base-url", "http://example.test"])
+    assert args.timeout == 30.0
+    sig = inspect.signature(smoke.run_smoke_checks)
+    assert sig.parameters["timeout"].default == 30.0
+
+
+def test_smoke_retries_health_once_on_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke = _load_smoke_module()
+    sleep_calls: list[float] = []
+    attempts = {"health": 0}
+    monkeypatch.setattr(smoke.time, "sleep", lambda seconds: sleep_calls.append(seconds))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            attempts["health"] += 1
+            if attempts["health"] == 1:
+                raise httpx.ReadTimeout("cold start timeout", request=request)
+            return httpx.Response(200, json={"status": "ok"}, headers={"X-Trace-Id": "tr-retry"})
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready", "database": "ok"})
+        return httpx.Response(404)
+
+    exit_code = smoke.main(
+        ["--base-url", "http://example.test"],
+        transport=httpx.MockTransport(handler),
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0, captured.err
+    assert attempts["health"] == 2
+    assert sleep_calls == [2.0]
+    assert "SMOKE OK:" in captured.out
+    assert "trace_id=tr-retry" in captured.out
+
+
+def test_smoke_fails_when_health_times_out_twice(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke = _load_smoke_module()
+    sleep_calls: list[float] = []
+    attempts = {"health": 0}
+    monkeypatch.setattr(smoke.time, "sleep", lambda seconds: sleep_calls.append(seconds))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            attempts["health"] += 1
+            raise httpx.ReadTimeout("still starting", request=request)
+        return httpx.Response(404)
+
+    exit_code = smoke.main(
+        ["--base-url", "http://example.test"],
+        transport=httpx.MockTransport(handler),
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert attempts["health"] == 2
+    assert sleep_calls == [2.0]
+    assert "SMOKE FAIL:" in captured.err
+    assert "ReadTimeout" in captured.err
+
+
+def test_smoke_does_not_retry_non_timeout_health_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke = _load_smoke_module()
+    sleep_calls: list[float] = []
+    attempts = {"health": 0}
+    monkeypatch.setattr(smoke.time, "sleep", lambda seconds: sleep_calls.append(seconds))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            attempts["health"] += 1
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(404)
+
+    exit_code = smoke.main(
+        ["--base-url", "http://example.test"],
+        transport=httpx.MockTransport(handler),
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert attempts["health"] == 1
+    assert sleep_calls == []
+    assert "ConnectError" in captured.err

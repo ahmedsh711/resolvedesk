@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import math
+import subprocess
+import sys
 import threading
 from typing import Any
 
@@ -58,6 +60,40 @@ class _FakeLangfuseClient:
         self.flush_calls += 1
         if self._raise_on_flush is not None:
             raise self._raise_on_flush
+
+
+def test_pii_masking_lazy_loads_presidio_only_when_redacting() -> None:
+    script = """
+import sys
+from resolvedesk_api.pii_masking import mask_pii_text
+
+assert "presidio_anonymizer" not in sys.modules
+clean = "Hello, how can I check my balance?"
+assert mask_pii_text(clean) == clean
+assert "presidio_anonymizer" not in sys.modules
+
+sample = (
+    "Customer Maya Carter email maya.carter@example.bank "
+    "card 4532-0151-1283-0366 ssn 123-45-6789 token Bearer superSecretTok123"
+)
+masked = mask_pii_text(
+    sample,
+    known_names=["Maya Carter"],
+    known_emails=["maya.carter@example.bank"],
+)
+assert masked == (
+    "Customer <PERSON> email <EMAIL_ADDRESS> "
+    "card <CREDIT_CARD> ssn <US_SSN> token <SECRET>"
+)
+assert "presidio_anonymizer" in sys.modules
+"""
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 def test_mask_known_names_case_insensitive_word_boundary() -> None:

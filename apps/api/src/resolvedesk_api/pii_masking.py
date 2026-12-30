@@ -1,23 +1,50 @@
-"""Deterministic PII and secret masking backed by Presidio AnonymizerEngine."""
+"""Deterministic PII and secret masking backed by lazily loaded Presidio AnonymizerEngine."""
 
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
-from presidio_anonymizer import AnonymizerEngine
-from presidio_anonymizer.entities import OperatorConfig, RecognizerResult
 
-_OPERATORS: dict[str, OperatorConfig] = {
-    "PERSON": OperatorConfig("replace", {"new_value": "<PERSON>"}),
-    "EMAIL_ADDRESS": OperatorConfig("replace", {"new_value": "<EMAIL_ADDRESS>"}),
-    "PHONE_NUMBER": OperatorConfig("replace", {"new_value": "<PHONE_NUMBER>"}),
-    "CREDIT_CARD": OperatorConfig("replace", {"new_value": "<CREDIT_CARD>"}),
-    "US_SSN": OperatorConfig("replace", {"new_value": "<US_SSN>"}),
-    "BANK_ACCOUNT": OperatorConfig("replace", {"new_value": "<BANK_ACCOUNT>"}),
-    "SECRET": OperatorConfig("replace", {"new_value": "<SECRET>"}),
-}
+@dataclass(frozen=True, slots=True)
+class _Span:
+    start: int
+    end: int
+    entity_type: str
+    score: float
+
+
+_PRESIDIO_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _load_presidio_unlocked() -> tuple[Any, dict[str, Any], type[Any]]:
+    from presidio_anonymizer import AnonymizerEngine
+    from presidio_anonymizer.entities import OperatorConfig, RecognizerResult
+
+    operators: dict[str, Any] = {
+        "PERSON": OperatorConfig("replace", {"new_value": "<PERSON>"}),
+        "EMAIL_ADDRESS": OperatorConfig("replace", {"new_value": "<EMAIL_ADDRESS>"}),
+        "PHONE_NUMBER": OperatorConfig("replace", {"new_value": "<PHONE_NUMBER>"}),
+        "CREDIT_CARD": OperatorConfig("replace", {"new_value": "<CREDIT_CARD>"}),
+        "US_SSN": OperatorConfig("replace", {"new_value": "<US_SSN>"}),
+        "BANK_ACCOUNT": OperatorConfig("replace", {"new_value": "<BANK_ACCOUNT>"}),
+        "SECRET": OperatorConfig("replace", {"new_value": "<SECRET>"}),
+    }
+    engine = AnonymizerEngine()  # type: ignore[no-untyped-call]
+    return engine, operators, RecognizerResult
+
+
+def _get_presidio() -> tuple[Any, dict[str, Any], type[Any]]:
+    """Lazily import and initialize Presidio once per process in a thread-safe manner."""
+    if _load_presidio_unlocked.cache_info().currsize:
+        return _load_presidio_unlocked()
+    with _PRESIDIO_LOCK:
+        return _load_presidio_unlocked()
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bBearer\s+[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE),
@@ -48,9 +75,6 @@ _PHONE_PATTERNS: tuple[tuple[re.Pattern[str], int, int], ...] = (
     (re.compile(r"(?<![\dA-Za-z])00\d{1,3}[\s.-](?:\d[\s.-]?){6,12}\d(?![\dA-Za-z])"), 9, 16),
 )
 
-_ANONYMIZER = AnonymizerEngine()  # type: ignore[no-untyped-call]
-
-
 def _digit_count(value: str) -> int:
     return sum(ch.isdigit() for ch in value)
 
@@ -74,7 +98,7 @@ def _normalize_known_values(values: Sequence[str], *, param_name: str) -> tuple[
     return tuple(cleaned)
 
 
-def _resolve_overlaps(results: list[RecognizerResult]) -> list[RecognizerResult]:
+def _resolve_overlaps(results: list[_Span]) -> list[_Span]:
     """Merge overlapping spans while keeping the highest-priority entity label."""
     if len(results) <= 1:
         return results
@@ -83,7 +107,7 @@ def _resolve_overlaps(results: list[RecognizerResult]) -> list[RecognizerResult]
         results,
         key=lambda r: (-r.score, -(r.end - r.start), r.start),
     )
-    accepted: list[RecognizerResult] = []
+    accepted: list[_Span] = []
     for candidate in prioritized:
         start = candidate.start
         end = candidate.end
@@ -117,10 +141,10 @@ def _resolve_overlaps(results: list[RecognizerResult]) -> list[RecognizerResult]
             merged_type = entity_type
             merged_score = score
 
-        accepted[target_idx] = RecognizerResult(
-            entity_type=merged_type,
+        accepted[target_idx] = _Span(
             start=merged_start,
             end=merged_end,
+            entity_type=merged_type,
             score=merged_score,
         )
 
@@ -133,13 +157,13 @@ def _detect_entities(
     *,
     known_names: tuple[str, ...],
     known_emails: tuple[str, ...],
-) -> list[RecognizerResult]:
-    results: list[RecognizerResult] = []
+) -> list[_Span]:
+    results: list[_Span] = []
 
     for name in known_names:
         pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
         for match in pattern.finditer(text):
-            results.append(RecognizerResult("PERSON", match.start(), match.end(), 1.0))
+            results.append(_Span(match.start(), match.end(), "PERSON", 1.0))
 
     for email in known_emails:
         pattern = re.compile(
@@ -147,33 +171,33 @@ def _detect_entities(
             re.IGNORECASE,
         )
         for match in pattern.finditer(text):
-            results.append(RecognizerResult("EMAIL_ADDRESS", match.start(), match.end(), 1.0))
+            results.append(_Span(match.start(), match.end(), "EMAIL_ADDRESS", 1.0))
 
     for secret_re in _SECRET_PATTERNS:
         for match in secret_re.finditer(text):
-            results.append(RecognizerResult("SECRET", match.start(), match.end(), 1.0))
+            results.append(_Span(match.start(), match.end(), "SECRET", 1.0))
 
     for match in _EMAIL_RE.finditer(text):
-        results.append(RecognizerResult("EMAIL_ADDRESS", match.start(), match.end(), 0.95))
+        results.append(_Span(match.start(), match.end(), "EMAIL_ADDRESS", 0.95))
 
     for match in _SSN_RE.finditer(text):
-        results.append(RecognizerResult("US_SSN", match.start(), match.end(), 0.95))
+        results.append(_Span(match.start(), match.end(), "US_SSN", 0.95))
 
     for match in _IBAN_RE.finditer(text):
         compact_len = len(match.group(0).replace(" ", ""))
         if 15 <= compact_len <= 34:
-            results.append(RecognizerResult("BANK_ACCOUNT", match.start(), match.end(), 0.95))
+            results.append(_Span(match.start(), match.end(), "BANK_ACCOUNT", 0.95))
 
     for match in _CARD_CANDIDATE_RE.finditer(text):
         digits = _digit_count(match.group(0))
         if 13 <= digits <= 19:
-            results.append(RecognizerResult("CREDIT_CARD", match.start(), match.end(), 0.92))
+            results.append(_Span(match.start(), match.end(), "CREDIT_CARD", 0.92))
 
     for phone_re, min_digits, max_digits in _PHONE_PATTERNS:
         for match in phone_re.finditer(text):
             digits = _digit_count(match.group(0))
             if min_digits <= digits <= max_digits:
-                results.append(RecognizerResult("PHONE_NUMBER", match.start(), match.end(), 0.80))
+                results.append(_Span(match.start(), match.end(), "PHONE_NUMBER", 0.80))
 
     return _resolve_overlaps(results)
 
@@ -193,10 +217,15 @@ def _mask_text_normalized(
     )
     if not detections:
         return text
-    anonymized = _ANONYMIZER.anonymize(
+    anonymizer, operators, recognizer_result_cls = _get_presidio()
+    analyzer_results = [
+        recognizer_result_cls(span.entity_type, span.start, span.end, span.score)
+        for span in detections
+    ]
+    anonymized = anonymizer.anonymize(
         text=text,
-        analyzer_results=detections,
-        operators=_OPERATORS,
+        analyzer_results=analyzer_results,
+        operators=operators,
     )
     return str(anonymized.text)
 
