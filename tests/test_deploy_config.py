@@ -75,6 +75,15 @@ def test_no_long_lived_aws_keys_in_workflows() -> None:
             )
 
 
+def test_deploy_triggers_are_manual_or_pr_only() -> None:
+    workflow = _load_workflow(DEPLOY_WORKFLOW)
+    triggers = workflow.get("on", workflow.get(True))
+    assert isinstance(triggers, dict)
+    assert "pull_request" in triggers
+    assert "workflow_dispatch" in triggers
+    assert "push" not in triggers
+
+
 def test_deploy_concurrency_does_not_cancel_prod() -> None:
     workflow = _load_workflow(DEPLOY_WORKFLOW)
     concurrency = workflow.get("concurrency")
